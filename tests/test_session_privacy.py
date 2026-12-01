@@ -1,4 +1,5 @@
 import json
+import asyncio
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,26 @@ import the_server as server
 
 
 class SessionPrivacyTests(unittest.TestCase):
+    def test_forget_only_authenticated_case_sessions(self):
+        import os
+        from fastapi import HTTPException
+        deleted, other = uuid.uuid4(), uuid.uuid4()
+        sessions = {}
+        for case in (deleted, deleted, other):
+            state = server.ChatState()
+            state.case_id = str(case)
+            sessions[str(uuid.uuid4())] = state
+        with tempfile.TemporaryDirectory() as folder, patch.object(server._context, "sessions", sessions), \
+                patch.object(server, "SESSION_STORAGE_PATH", str(Path(folder, "snapshot"))), \
+                patch.dict(os.environ, {"TRACE_STREAM_API_KEY": "local-test"}):
+            with self.assertRaises(HTTPException):
+                asyncio.run(server.forget_case_sessions(deleted, None))
+            self.assertEqual(len(sessions), 3)
+            for _ in range(2):
+                self.assertEqual(asyncio.run(server.forget_case_sessions(deleted, "local-test")).status_code, 204)
+            self.assertEqual([state.case_id for state in sessions.values()], [str(other)])
+            self.assertEqual(set(json.loads(Path(folder, "snapshot").read_text())), set(sessions))
+
     def test_save_restart_expire_and_legacy_cleanup(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server._context, "sessions", {}):
             path = Path(folder) / "sessions.pkl"

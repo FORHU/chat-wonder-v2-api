@@ -452,6 +452,16 @@ def _require_trace_key(provided: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Invalid API key.")
 
 
+@app.delete("/internal/case-sessions/{case_id}")
+async def forget_case_sessions(case_id: uuid.UUID, x_api_key: Optional[str] = Header(default=None)):
+    _require_trace_key(x_api_key)
+    for session_id, state in list(_context.sessions.items()):
+        if getattr(state, "case_id", None) == str(case_id):
+            _context.sessions.pop(session_id, None)
+    save_sessions_to_disk()
+    return Response(status_code=204)
+
+
 @app.get("/trace-stream/{session_id}", summary="Session-scoped, customer-safe trace SSE stream (consumed by ilovelawyer-api)")
 async def scoped_trace_stream(session_id: str, x_api_key: Optional[str] = Header(default=None)):
     """Unlike the unscoped /trace-stream above, this only yields events for `session_id`, only the
@@ -486,6 +496,7 @@ async def scoped_trace_stream(session_id: str, x_api_key: Optional[str] = Header
 
 class ChatRequest(BaseModel):
     user_input: str = ""
+    case_id: Optional[str] = None
     # Locale the reply should be written in ("en", "tl", "ko"), decided upstream by
     # ilovelawyer-api's Jev triage and passed in rather than guessed here. When absent we fall
     # back to langid on the query, which is unreliable on legal text: "uk law" classifies as
@@ -4275,6 +4286,8 @@ def _chat(request: ChatRequest):
     llm_usage.start_turn()
     _t_start = time.time()
     session_id = request.session_id
+    if request.case_id:
+        get_session_state(session_id).case_id = request.case_id
     user_input = request.user_input or request.user_history_select or ""
 
     persona, user_input, filtered_tools, addendum_override = process_persona(user_input, request.jurisdiction)
@@ -4552,7 +4565,6 @@ def _chat(request: ChatRequest):
         state.pending_messages = result["messages"]
         state.pending_tools = result["tools"]
         state.pending_addendum = addendum_override
-        _context.sessions[session_id] = state
         try:
             args_parsed = json.loads(fc.get("arguments", "{}"))
         except Exception:
@@ -4603,7 +4615,6 @@ def _chat(request: ChatRequest):
         elif state.last_maps_result and not (state.last_nav_result or {}).get("target_url"):
             state.last_nav_result = {"target_url": "/map", "confidence": 1.0, "extracted_entities": None, "system_message": ""}
     state.generated.append(final_text)
-    _context.sessions[session_id] = state
 
     reasoning = None
     decisions = None
@@ -4671,7 +4682,6 @@ def approve(request: ApproveRequest):
     }
 
     if decision == "rejected":
-        _context.sessions[session_id] = state
         return {
             "usage": llm_usage.current().to_dict(),
             "status": "rejected",
@@ -4725,7 +4735,6 @@ def approve(request: ApproveRequest):
         state.pending_messages = cont_result["messages"]
         state.pending_tools = cont_result["tools"]
         state.pending_addendum = addendum_override
-        _context.sessions[session_id] = state
         try:
             args_parsed = json.loads(new_fc.get("arguments", "{}"))
         except Exception:
@@ -4753,7 +4762,6 @@ def approve(request: ApproveRequest):
             state=state,
         )
     state.generated.append(final_text)
-    _context.sessions[session_id] = state
 
     return {
         "usage": llm_usage.current().to_dict(),
@@ -4892,7 +4900,6 @@ async def chat_stream(websocket: WebSocket):
                             state.pending_messages = hitl_data["messages"]
                             state.pending_tools = hitl_data.get("tools")
                             state.pending_addendum = addendum_override
-                            _context.sessions[session_id] = state
                             try:
                                 args_parsed = json.loads(new_fc.get("arguments", "{}"))
                             except Exception:
@@ -4942,7 +4949,6 @@ async def chat_stream(websocket: WebSocket):
                     if _legal_mode or _is_intake_resume:
                         await websocket.send_text(final_text)
                     state.generated.append(final_text)
-                _context.sessions[session_id] = state
                 await _send_usage(websocket, session_id)
                 await websocket.send_text(_context.__END__)
                 continue
@@ -5146,7 +5152,6 @@ async def chat_stream(websocket: WebSocket):
                         system_message = nav_text
                     state.prompt.append(user_input)
                     state.generated.append(system_message)
-                    _context.sessions[session_id] = state
                     await websocket.send_text(system_message)
                     await websocket.send_text(f"[NAV_DATA]{json.dumps(state.last_nav_result)}")
                     await _send_usage(websocket, session_id)
@@ -5175,7 +5180,6 @@ async def chat_stream(websocket: WebSocket):
                         state.pending_messages = hitl_data["messages"]
                         state.pending_tools = hitl_data.get("tools")
                         state.pending_addendum = addendum_override
-                        _context.sessions[session_id] = state
                         try:
                             args_parsed = json.loads(fc.get("arguments", "{}"))
                         except Exception:
@@ -5236,12 +5240,10 @@ async def chat_stream(websocket: WebSocket):
                         related_cases = select_related_cases(state.last_search_legal_results)
                         await websocket.send_text(f"[RELATED_CASES]{json.dumps(related_cases)}")
                     state.generated.append(final_text)
-                    _context.sessions[session_id] = state
                 else:
                     # Tool was called but LLM produced no text — still persist the turn
                     state.prompt.append(user_input)
                     state.generated.append("")
-                    _context.sessions[session_id] = state
                 # Structured data frames fire regardless of whether LLM produced text,
                 # so the panel renders even when the LLM terminates silently after a tool call.
                 if persona == "stylist":
@@ -5541,7 +5543,6 @@ def import_chat(request: ImportRequest):
         df = pd.read_csv(io.StringIO(request.conversation), encoding="cp949")
     state.prompt = df["Prompt"].tolist()
     state.generated = df["Response"].tolist()
-    _context.sessions[request.session_id] = state
     broadcast_trace("cognition", "Chat imported.", request.session_id,
         summary="Conversation imported successfully.")
     return {"message": "Chat imported successfully."}
