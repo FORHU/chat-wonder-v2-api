@@ -49,6 +49,17 @@ def _broadcast(**kwargs):
 # Provisional -- same posture as decisions_research.py's SECTION_HELPS_MIN/ACT_CENTRAL_MIN
 # ("provisional, not trusted as-is"). To be set from real comparison data, not guessed.
 MODEL_DECISION_CONFIDENCE_MIN = 0.5
+_KR_CLIENT_PERSONAS = frozenset({"intake_kr", "auto"})
+_KR_CLIENT_SAFE_MODEL = "gpt-5.6-luna"
+
+
+def _model_permitted(persona: str, model: str) -> bool:
+    """A routing override is configuration, not permission to send KR client data to DeepSeek."""
+    return not (persona in _KR_CLIENT_PERSONAS and mr.is_deepseek_model(model))
+
+
+def _safe_default(persona: str, default_model: str) -> str:
+    return default_model if _model_permitted(persona, default_model) else _KR_CLIENT_SAFE_MODEL
 
 
 def _model_decision_timeout_s() -> float:
@@ -117,27 +128,35 @@ def decide_turn_model(
     MANUAL override (if any) always wins over them. Broadcasts the outcome either way
     (the_server.broadcast_model_decision) so it's visible on the live trace even when nothing
     changed."""
+    safe_default = _safe_default(persona, default_model)
     override = ro.get_override(persona)
     if override.get("routingMode") == "MANUAL" and override.get("manualPinnedModel"):
         chosen = override["manualPinnedModel"]
+        if not _model_permitted(persona, chosen):
+            _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=safe_default, decision_source="policy_blocked", session_id=session_id)
+            return _decision_result(safe_default, "policy_blocked", None)
         _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=chosen, decision_source="manual", session_id=session_id)
         return _decision_result(chosen, "manual", None)
 
-    options = _compatible_candidates([m for m in (candidate_models or []) if m != default_model], require_responses_api_ok)
+    options = _compatible_candidates(
+        [m for m in (candidate_models or []) if m != safe_default and _model_permitted(persona, m)],
+        require_responses_api_ok,
+    )
     if not options:
-        _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=default_model, decision_source="default", session_id=session_id)
-        return _decision_result(default_model, "default", None)
+        source = "policy_blocked" if safe_default != default_model else "default"
+        _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=safe_default, decision_source=source, session_id=session_id)
+        return _decision_result(safe_default, source, None)
 
     try:
         best_model, best_p = _best_candidate(client, query, options)
     except Exception as e:  # noqa: BLE001 -- a Decisions API failure must never block or alter the turn
         _logger.warning("decide_turn_model failed for persona=%s, keeping default: %s", persona, e)
-        _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=default_model, decision_source="default", session_id=session_id)
-        return _decision_result(default_model, "default", None)
+        _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=safe_default, decision_source="default", session_id=session_id)
+        return _decision_result(safe_default, "default", None)
 
     if best_model is None or best_p < MODEL_DECISION_CONFIDENCE_MIN:
-        _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=default_model, decision_source="default", session_id=session_id, confidence=best_p if best_model else None)
-        return _decision_result(default_model, "default", best_p if best_model else None)
+        _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=safe_default, decision_source="default", session_id=session_id, confidence=best_p if best_model else None)
+        return _decision_result(safe_default, "default", best_p if best_model else None)
 
     _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=best_model, decision_source="race_corrected", session_id=session_id, confidence=best_p)
     return _decision_result(best_model, "race_corrected", best_p)
@@ -156,33 +175,43 @@ def decide_tool_model(
     """CW-7. A tool-specific pin in the persona's override always wins; otherwise identical
     precedence to decide_turn_model, gated by MODEL_SENSITIVE_TOOLS (empty by default -- an
     unflagged tool makes zero Decisions API calls, zero latency/cost, by construction)."""
+    safe_default = _safe_default(persona, default_model)
     override = ro.get_override(persona)
     tool_overrides = override.get("toolOverrides") or {}
     if tool_name in tool_overrides and tool_overrides[tool_name]:
         chosen = tool_overrides[tool_name]
+        if not _model_permitted(persona, chosen):
+            _broadcast(persona=persona, decision_kind="tool", from_model=default_model, to_model=safe_default, decision_source="policy_blocked", session_id=session_id, tool_name=tool_name)
+            return _decision_result(safe_default, "policy_blocked", None)
         _broadcast(persona=persona, decision_kind="tool", from_model=default_model, to_model=chosen, decision_source="tool_override", session_id=session_id, tool_name=tool_name)
         return _decision_result(chosen, "tool_override", None)
 
     if override.get("routingMode") == "MANUAL" and override.get("manualPinnedModel"):
         chosen = override["manualPinnedModel"]
+        if not _model_permitted(persona, chosen):
+            _broadcast(persona=persona, decision_kind="tool", from_model=default_model, to_model=safe_default, decision_source="policy_blocked", session_id=session_id, tool_name=tool_name)
+            return _decision_result(safe_default, "policy_blocked", None)
         _broadcast(persona=persona, decision_kind="tool", from_model=default_model, to_model=chosen, decision_source="manual", session_id=session_id, tool_name=tool_name)
         return _decision_result(chosen, "manual", None)
 
     if tool_name not in _sensitive_tools():
-        return _decision_result(default_model, "default", None)
+        return _decision_result(safe_default, "policy_blocked" if safe_default != default_model else "default", None)
 
-    options = _compatible_candidates([m for m in (candidate_models or []) if m != default_model], require_responses_api_ok)
+    options = _compatible_candidates(
+        [m for m in (candidate_models or []) if m != safe_default and _model_permitted(persona, m)],
+        require_responses_api_ok,
+    )
     if not options:
-        return _decision_result(default_model, "default", None)
+        return _decision_result(safe_default, "policy_blocked" if safe_default != default_model else "default", None)
 
     try:
         best_model, best_p = _best_candidate(client, query, options)
     except Exception as e:  # noqa: BLE001
         _logger.warning("decide_tool_model failed for persona=%s tool=%s, keeping default: %s", persona, tool_name, e)
-        return _decision_result(default_model, "default", None)
+        return _decision_result(safe_default, "default", None)
 
     if best_model is None or best_p < MODEL_DECISION_CONFIDENCE_MIN:
-        return _decision_result(default_model, "default", best_p if best_model else None)
+        return _decision_result(safe_default, "default", best_p if best_model else None)
 
     _broadcast(persona=persona, decision_kind="tool", from_model=default_model, to_model=best_model, decision_source="race_corrected", session_id=session_id, tool_name=tool_name, confidence=best_p)
     return _decision_result(best_model, "race_corrected", best_p)

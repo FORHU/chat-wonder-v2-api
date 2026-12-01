@@ -399,7 +399,7 @@ def run_function_chain_responses(
 
     def perform_responses_call(items):
         if model_registry.is_deepseek_model(_current_model):
-            client = model_registry.get_client(_current_model, state.openai_client)
+            client = model_registry.get_client(_current_model, state.openai_client, persona=persona)
             chat_tools = tools if tools is not None else _context.fun_manifest
             llm_usage.current().add_pass()
             return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools)
@@ -683,7 +683,7 @@ async def streaming_run_function_chain_responses(
 
     def perform_responses_call(items):
         if model_registry.is_deepseek_model(_current_model):
-            client = model_registry.get_client(_current_model, state.openai_client)
+            client = model_registry.get_client(_current_model, state.openai_client, persona=persona)
             chat_tools = tools if tools is not None else _context.fun_manifest
             llm_usage.current().add_pass()
             return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools)
