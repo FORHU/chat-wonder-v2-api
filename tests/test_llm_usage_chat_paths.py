@@ -74,6 +74,7 @@ class _FakeWS:
     client_state = WebSocketState.CONNECTED
 
     def __init__(self, messages):
+        self.headers = {}
         self._messages = list(messages)
         self.sent = []
 

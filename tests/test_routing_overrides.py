@@ -13,6 +13,8 @@ import urllib.error
 from unittest.mock import patch
 
 import routing_overrides as ro
+import model_registry
+import model_router
 
 
 def _fake_urlopen(rows):
@@ -52,6 +54,29 @@ class GetOverrideTests(unittest.TestCase):
         self.assertEqual(result["routingMode"], "MANUAL")
         self.assertEqual(result["manualPinnedModel"], "gpt-6-luna")
         self.assertEqual(result["source"], "cache")
+
+    def test_signed_tenant_controls_turn_tool_and_dispatch_for_a_shared_persona(self):
+        model = "provider/DeepSeek:deepseek-chat"
+        allowed = "gpt-5.6-luna"
+        row = {"persona": "legal", "routingMode": "MANUAL", "manualPinnedModel": model,
+               "toolOverrides": {"lookup": model}}
+        with patch.object(ro, "_fetch_overrides", return_value={
+            "overrides": [], "tenantOverrides": [dict(row, tenantCode=site) for site in ("KR", "PH", "UK")]
+        }), patch("model_router._broadcast"):
+            for site in ("KR", "PH", "UK"):
+                claims = f"routing-v1:{site}:{int(time.time())}"
+                signature = hmac.digest(os.environ["CHAT_WONDER_API_KEY"].encode(), claims.encode(), "sha256").hex()
+                ro.bind_signed_tenant(claims + ":" + signature)
+                turn = model_router.decide_turn_model(None, "legal", model)
+                tool = model_router.decide_tool_model(None, "legal", "lookup", model)
+                expected = allowed if site == "KR" else model
+                self.assertEqual(turn["model"], expected)
+                self.assertEqual(tool["model"], expected)
+                if site == "KR":
+                    with self.assertRaises(model_registry.DeepSeekBlockedError):
+                        model_registry.get_client(model, object())
+                    auto = model_router.decide_turn_model(None, "unconfigured", model, candidate_models=[model])
+                    self.assertEqual(auto["model"], allowed)
 
     def test_each_signed_tenant_reads_its_own_shared_persona_and_tools(self):
         now = int(time.time())

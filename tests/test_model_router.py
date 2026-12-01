@@ -139,13 +139,15 @@ class ManualOverrideTests(unittest.TestCase):
             result = router.decide_tool_model(None, "auto", "any_tool", "gpt-5.6-luna")
         self.assertEqual(result, {"model": "gpt-5.6-luna", "decision_source": "policy_blocked", "confidence": None})
 
-    def test_kr_lawyer_manual_deepseek_pin_remains_configurable(self):
+    def test_stale_kr_lawyer_manual_deepseek_pin_uses_safe_default(self):
         def manual(*_a, **_k):
             return {"persona": "legal_kr", "routingMode": "MANUAL", "manualPinnedModel": "deepseek-reasoner", "toolOverrides": None, "source": "cache"}
 
         with patch("routing_overrides.get_override", side_effect=manual), patch("model_router._broadcast"):
             result = router.decide_turn_model(None, "legal_kr", "gpt-5.6-luna")
-        self.assertEqual(result["model"], "deepseek-reasoner")
+        self.assertEqual(result["model"], "gpt-5.6-luna")
+        self.assertEqual(result["decision_source"], "policy_blocked")
+
     def test_turn_manual_override_short_circuits_before_any_decisions_call(self):
         def manual(*_a, **_k):
             return {"persona": "legal_uk", "routingMode": "MANUAL", "manualPinnedModel": "deepseek-chat", "toolOverrides": None, "source": "cache"}

@@ -81,6 +81,11 @@ def bind_signed_tenant(header: Optional[str]):
     _TENANT.set(tenant)
 
 
+def current_routing_tenant() -> Optional[str]:
+    """The authenticated tenant bound to this request, including during cache outages."""
+    return _TENANT.get()
+
+
 def refresh(force: bool = False) -> bool:
     """Refreshes the cache now, regardless of TTL when `force` is set. Returns whether the
     refresh succeeded. On failure, the previous snapshot (if any) is left untouched."""

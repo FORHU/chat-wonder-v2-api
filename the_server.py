@@ -3583,6 +3583,8 @@ def reason_loop(state, query: str, session_id: str = None, tools: list = None, a
     _model, _reasoning_effort, _temperature, _max_chains = _legal_model_override(persona, state, query, session_id)
     if persona in INTAKE_PERSONAS:
         _model, _reasoning_effort = _intake_model_override(persona, session_id, query)
+    if _model is None:
+        _model = model_router.permitted_default(persona, _context.model)
     _chain_kwargs = {"max_chains": _max_chains} if _max_chains is not None else {}
     # HITL is disabled: every persona (including the untagged "auto" default)
     # auto-approves function calls, so /chat and the websocket path never
@@ -3974,6 +3976,8 @@ async def streaming_reason_loop(state, query: str, session_id: str = None, tools
     _model, _reasoning_effort, _temperature, _max_chains = _legal_model_override(persona, state, query, session_id)
     if persona in INTAKE_PERSONAS:
         _model, _reasoning_effort = _intake_model_override(persona, session_id, query)
+    if _model is None:
+        _model = model_router.permitted_default(persona, _context.model)
     _chain_kwargs = {"max_chains": _max_chains} if _max_chains is not None else {}
     # HITL is disabled: every persona (including the untagged "auto" default)
     # auto-approves function calls, so /chat and the websocket path never
