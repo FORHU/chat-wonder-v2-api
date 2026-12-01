@@ -35,6 +35,7 @@ import llm_usage
 import routing_overrides
 import model_registry
 import model_router
+import tier_routing
 from legal_verify import DRAFT_DISCARD, Verifier, inject_verifier_feedback, verifier_trace_text
 
 
@@ -52,19 +53,27 @@ def create_response(client, **args):
     direct responses.create call is added anywhere else.
     """
     turn = llm_usage.current()  # captured now: a stream may be consumed on another thread
+    billed_call = tier_routing.authorize(args, responses=True)
+    if billed_call:
+        client = client.with_options(max_retries=0)
     result = client.responses.create(**{**args, "store": False})
+    if billed_call and not args.get("stream"):
+        billed_call.settle(getattr(result, "usage", None), getattr(result, "model", None))
     try:
         if args.get("stream"):
-            return _tracked_events(result, turn)
+            return _tracked_events(result, turn, billed_call)
         turn.add(getattr(result, "usage", None), getattr(result, "model", None) or args.get("model"))
     except Exception:
         pass
     return result
 
 
-def _tracked_events(stream, turn):
+def _tracked_events(stream, turn, billed_call=None):
     """Pass every event through unchanged, recording usage from response.completed."""
     for event in stream:
+        if billed_call and getattr(event, "type", None) in ("response.completed", "response.incomplete", "response.failed"):
+            response = getattr(event, "response", None)
+            billed_call.settle(getattr(response, "usage", None), getattr(response, "model", None))
         llm_usage.record_response_event(turn, event)
         yield event
 
@@ -303,7 +312,7 @@ def _decisions_prefetch(state, function_call: dict, result, query: str, session_
     """R2 prototype (decisions_research.py): after a legislation search, choose and fetch the most
     useful sections with OpenAI's Decisions API. Returns [{"args", "result", "label"}] (empty when off,
     not applicable, or on any failure). Off unless LEGAL_DECISIONS_PREFETCH=true; never raises."""
-    if not decisions_research.prefetch_enabled():
+    if tier_routing.active() or not decisions_research.prefetch_enabled():
         return []
 
     def run_tool(name: str, args: dict):

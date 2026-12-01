@@ -32,6 +32,7 @@ from llm_usage import make_openai_client
 import model_registry
 import model_router
 import routing_overrides
+import tier_routing
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Query, Header
 from starlette.websockets import WebSocketState
 from fastapi.middleware.cors import CORSMiddleware
@@ -1088,7 +1089,8 @@ def _generate_audio_overview_script(legal_response: str, state) -> dict | None:
             f"Legal analysis (first 6000 chars):\n{legal_response[:6000]}"
         )
         t0 = time.time()
-        completion = state.openai_client.chat.completions.create(
+        completion = tier_routing.text_completion(
+            state.openai_client,
             model=_context.model,
             messages=[
                 {"role": "system", "content": "Return only valid JSON. No markdown, no explanation."},
@@ -1129,7 +1131,8 @@ def _generate_structured_data(legal_response: str, state) -> dict | None:
             f"Legal analysis (first 2500 chars):\n{legal_response[:2500]}"
         )
         t0 = time.time()
-        completion = state.openai_client.chat.completions.create(
+        completion = tier_routing.text_completion(
+            state.openai_client,
             model=_context.model,
             messages=[
                 {"role": "system", "content": "Return only valid JSON. No markdown, no explanation."},
@@ -1229,12 +1232,12 @@ def _generate_mind_map(legal_response: str, state, case_context: str | None = No
         try:
             # JSON mode keeps a long tree parseable. CHAT_MODEL / base_url are configurable, so a
             # provider that doesn't support it gets the same call without it.
-            completion = state.openai_client.chat.completions.create(**params, response_format={"type": "json_object"})
+            completion = tier_routing.text_completion(state.openai_client, **params, response_format={"type": "json_object"})
         except Exception as e:
             if "response_format" not in str(e) and "json_object" not in str(e):
                 raise
             logging.info("_generate_mind_map: response_format unsupported, retrying without it (%s)", e)
-            completion = state.openai_client.chat.completions.create(**params)
+            completion = tier_routing.text_completion(state.openai_client, **params)
         choice = completion.choices[0]
         raw = choice.message.content or ""
         parsed = _extract_json_object(raw)
@@ -1483,7 +1486,8 @@ def _generate_reasoning_explanation(user_input: str, legal_response: str, search
             "action the answer gives. Empty array if the answer gives none."
         )
         t0 = time.time()
-        completion = state.openai_client.chat.completions.create(
+        completion = tier_routing.text_completion(
+            state.openai_client,
             model=_context.model,
             messages=[
                 {"role": "system", "content": "Return only valid JSON. No markdown, no explanation outside the JSON."},
@@ -1562,7 +1566,8 @@ def _generate_decision_records(user_input: str, legal_response: str, search_resu
             f"{legal_decisions.DECISION_RECORDS_SCHEMA_PROMPT}"
         )
         t0 = time.time()
-        completion = state.openai_client.chat.completions.create(
+        completion = tier_routing.text_completion(
+            state.openai_client,
             model=_context.model,
             messages=[
                 {"role": "system", "content": "Return only valid JSON. No markdown, no explanation outside the JSON."},
@@ -1883,7 +1888,8 @@ def normalize_text_blocks(text: str) -> str:
 def summarize_conversation(state, new_history: str):
     combined = getattr(state, "summary", "") + "\n\n" + new_history
     try:
-        resp = state.openai_client.chat.completions.create(
+        resp = tier_routing.text_completion(
+            state.openai_client,
             model=_context.model,
             temperature=0.3,
             messages=[
@@ -2303,6 +2309,7 @@ def _prefill_uk_pleading_authorities(function_call: dict, session_id: str) -> No
 
 def execute_function_call(function_call: dict, session_id: str = None):
     func_name = function_call.get("name")
+    tier_routing.check_tool(func_name)
     try:
         func_args = json.loads(function_call.get("arguments", "{}"))
     except Exception:
@@ -2884,7 +2891,8 @@ def run_function_chain(state, messages: list, max_chains: int = 7, session_id: s
         # gathered instead of returning an empty answer.
         try:
             llm_usage.current().add_pass()
-            forced = state.openai_client.chat.completions.create(
+            forced = tier_routing.text_completion(
+                state.openai_client,
                 model=model or _context.model,
                 messages=messages + [{
                     "role": "system",
@@ -3387,13 +3395,17 @@ def _attribution_judge(state):
     client = getattr(state, "openai_client", None)
     if client is None or not attribution_check_enabled():
         return None
-    model = os.getenv("LEGAL_ATTRIBUTION_MODEL") or os.getenv("LEGAL_CHAT_MODEL_UK") or "gpt-5.6-luna"
+    model = tier_routing.selected("legal_uk") or os.getenv("LEGAL_ATTRIBUTION_MODEL") or os.getenv("LEGAL_CHAT_MODEL_UK") or "gpt-5.6-luna"
 
     def judge(system: str, user: str) -> str:
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        if tier_routing.active() and model_registry.is_deepseek_model(model):
+            result = tier_routing.text_completion(client, model=model, messages=messages)
+            return result.choices[0].message.content or ""
         result = legal_responses_chain.create_response(
             client,
             model=model,
-            input=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            input=messages,
             reasoning={"effort": "low"},
             timeout=90,
         )
@@ -3934,7 +3946,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
         try:
             llm_usage.current().add_pass()
             forced = await asyncio.to_thread(
-                state.openai_client.chat.completions.create,
+                tier_routing.text_completion, state.openai_client,
                 model=model or _context.model,
                 messages=messages + [{
                     "role": "system",
@@ -4199,12 +4211,31 @@ async def get_new_session_id():
 @app.post("/chat")
 def chat(request: ChatRequest, x_routing_tenant: Optional[str] = Header(default=None)):
     routing_overrides.bind_signed_tenant(x_routing_tenant)
+    tier_routing.bind(None)
+    return _chat(request)
+
+
+@app.post("/chat/tier")
+def chat_with_tier(request: ChatRequest, x_routing_tier: str = Header(),
+                   x_routing_tenant: Optional[str] = Header(default=None)):
+    routing_overrides.bind_signed_tenant(x_routing_tenant)
+    try:
+        tier_routing.bind(x_routing_tier)
+        return _chat(request)
+    except tier_routing.TierRoutingError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    finally:
+        tier_routing.bind(None)
+
+
+def _chat(request: ChatRequest):
     llm_usage.start_turn()
     _t_start = time.time()
     session_id = request.session_id
     user_input = request.user_input or request.user_history_select or ""
 
     persona, user_input, filtered_tools, addendum_override = process_persona(user_input, request.jurisdiction)
+    tier_routing.bind_legal_tools(persona, filtered_tools)
     if persona == "legal":
         user_input, _prefetch = prepare_legal_turn(user_input)
         if _prefetch and session_id and session_id in _context.sessions:
@@ -4727,7 +4758,15 @@ async def _send_usage(websocket, session_id):
 @app.websocket("/chat-stream")
 async def chat_stream(websocket: WebSocket):
     routing_overrides.bind_signed_tenant(websocket.headers.get("x-routing-tenant"))
-    await websocket.accept()
+    try:
+        tier_routing.bind(websocket.headers.get("x-routing-tier"))
+    except tier_routing.TierRoutingError:
+        await websocket.close(code=1008)
+        return
+    if tier_routing.active():
+        await websocket.accept(headers=[(b"x-tier-routing-version", b"1")])
+    else:
+        await websocket.accept()
     try:
         while True:
             raw_data = await websocket.receive_text()
@@ -4738,6 +4777,9 @@ async def chat_stream(websocket: WebSocket):
                 continue
 
             msg_type = data.get("type", "chat")
+            if tier_routing.active() and msg_type != "chat":
+                await websocket.close(code=1008)
+                return
             llm_usage.start_turn()
 
             if msg_type == "approve":
@@ -4888,6 +4930,12 @@ async def chat_stream(websocket: WebSocket):
             state.current_query = user_input
 
             persona, user_input, filtered_tools, addendum_override = process_persona(user_input, request.jurisdiction)
+            try:
+                tier_routing.bind_legal_tools(persona, filtered_tools)
+            except tier_routing.TierRoutingError as error:
+                await websocket.send_text(f"[Error] {error}")
+                await websocket.close(code=1008)
+                return
             if persona == "legal":
                 user_input, _prefetch = prepare_legal_turn(user_input)
                 if _prefetch and session_id and session_id in _context.sessions:
@@ -5357,6 +5405,8 @@ async def chat_stream(websocket: WebSocket):
 
     except WebSocketDisconnect:
         logging.debug("WebSocket connection closed.")
+    finally:
+        tier_routing.bind(None)
 
 
 @app.post("/install-embeddings")
