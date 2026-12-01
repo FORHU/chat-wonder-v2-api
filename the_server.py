@@ -13,12 +13,11 @@ import sys
 import subprocess
 import importlib.util
 import logging
-import pickle
 import hmac
 import zipfile
 import tempfile
 import shutil
-from threading import Thread
+from threading import Lock, Thread
 from typing import Optional, List
 
 import dotenv
@@ -215,38 +214,71 @@ SESSION_TTL_SECONDS = 3600
 SESSION_STORAGE_PATH = "sessions.pkl"
 SESSION_RESTORE_WINDOW = 600  # only restore sessions used within the last 10 minutes
 
+_snapshot_lock = Lock()
+
+
 def save_sessions_to_disk():
-    try:
-        with open(SESSION_STORAGE_PATH, "wb") as f:
-            pickle.dump(_context.sessions, f)
-        logging.debug(f"Saved {len(_context.sessions)} sessions to disk.")
-    except Exception as e:
-        logging.error(f"Failed to save sessions: {e}")
+    # Store only opaque UUID session handles and activity times. Chat history is held by the caller.
+    now = time.time()
+    with _snapshot_lock:
+        snapshot = {}
+        for sid, state in list(_context.sessions.items()):
+            if not isinstance(sid, str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", sid):
+                continue
+            if 0 <= now - state.last_used < SESSION_RESTORE_WINDOW:
+                snapshot[sid] = state.last_used
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(SESSION_STORAGE_PATH) or ".",
+                                             encoding="utf-8", delete=False) as out:
+                tmp = out.name
+                json.dump(snapshot, out)
+            os.replace(tmp, SESSION_STORAGE_PATH)
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+
 
 def load_sessions_from_disk():
-    if not os.path.exists(SESSION_STORAGE_PATH):
-        return
-    try:
-        with open(SESSION_STORAGE_PATH, "rb") as f:
-            saved_sessions = pickle.load(f)
-        now = time.time()
-        restored = 0
-        for sid, state in saved_sessions.items():
-            if now - state.last_used < SESSION_RESTORE_WINDOW:
-                _context.sessions[sid] = state
-                restored += 1
-        logging.info(f"Restored {restored} active session(s) from disk.")
-    except Exception as e:
-        logging.error(f"Failed to load sessions: {e}")
+    with _snapshot_lock:
+        try:
+            with open(SESSION_STORAGE_PATH, encoding="utf-8") as source:
+                snapshot = json.load(source)
+            now = time.time()
+            if isinstance(snapshot, dict):
+                for sid, stamp in snapshot.items():
+                    if not isinstance(stamp, (float, int)) or not 0 <= now - stamp < SESSION_RESTORE_WINDOW:
+                        continue
+                    if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", sid):
+                        continue
+                    state = ChatState()
+                    state.last_used = stamp
+                    _context.sessions[sid] = state
+        except FileNotFoundError:
+            return
+        except (UnicodeError, ValueError):
+            logging.info("Discarding legacy or unreadable session snapshot")
+        finally:
+            try:
+                os.unlink(SESSION_STORAGE_PATH)
+            except FileNotFoundError:
+                pass
+
+
+def expire_sessions():
+    now = time.time()
+    for sid, state in list(_context.sessions.items()):
+        if now - state.last_used >= SESSION_TTL_SECONDS:
+            _context.sessions.pop(sid, None)
+    save_sessions_to_disk()
+
 
 def cleanup_sessions():
     while True:
-        now = time.time()
-        expired = [sid for sid, s in list(_context.sessions.items()) if now - s.last_used > SESSION_TTL_SECONDS]
-        for sid in expired:
-            del _context.sessions[sid]
-        if _context.sessions:
-            save_sessions_to_disk()
+        try:
+            expire_sessions()
+        except OSError:
+            logging.exception("Could not refresh session snapshot")
         time.sleep(600)
 
 # ---------------------------------------------------------------------------
