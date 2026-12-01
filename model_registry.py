@@ -22,6 +22,7 @@ _deepseek_client = None
 # here — see confidence.py's module docstring for why this gap is the premise of that module,
 # not a bug to work around.
 _LOGPROB_CAPABLE_PREFIXES = ("gpt-4o", "gpt-4.1", "deepseek-chat")
+_KR_CLIENT_PERSONAS = frozenset({"intake_kr", "auto"})
 
 
 def is_deepseek_model(model: str) -> bool:
@@ -44,11 +45,17 @@ def logprob_capable_prefixes() -> tuple:
     return _LOGPROB_CAPABLE_PREFIXES
 
 
-def get_client(model: str, fallback_client):
+class DeepSeekBlockedError(RuntimeError):
+    pass
+
+
+def get_client(model: str, fallback_client, *, persona: str | None = None):
     """fallback_client is state.openai_client, reused as-is for every OpenAI
     model id (same credentials/usage-tracking as today, zero behavior change).
     Only a deepseek-* model id gets routed to a separate client, built once
     and cached, so repeated calls don't re-authenticate."""
+    if persona in _KR_CLIENT_PERSONAS and is_deepseek_model(model):
+        raise DeepSeekBlockedError(f"model_registry: {persona} cannot dispatch a DeepSeek model.")
     if not is_deepseek_model(model):
         return fallback_client
     global _deepseek_client

@@ -49,6 +49,14 @@ class GetClientTests(unittest.TestCase):
 
     def test_deepseek_model_builds_and_caches_a_client(self):
         mr._deepseek_client = None
+
+    def test_kr_client_cannot_dispatch_deepseek_even_if_called_directly(self):
+        with self.assertRaises(mr.DeepSeekBlockedError):
+            mr.get_client("deepseek-chat", object(), persona="intake_kr")
+
+    def test_shared_auto_persona_cannot_dispatch_deepseek_even_if_called_directly(self):
+        with self.assertRaises(mr.DeepSeekBlockedError):
+            mr.get_client("deepseek-chat", object(), persona="auto")
         with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}), patch("model_registry.make_openai_client") as make:
             make.return_value = "the-client"
             first = mr.get_client("deepseek-chat", object())

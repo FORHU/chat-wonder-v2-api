@@ -2720,7 +2720,7 @@ def run_function_chain(state, messages: list, max_chains: int = 7, session_id: s
             args["parallel_tool_calls"] = False
         args = model_registry.shape_chat_args(_model, args)
         llm_usage.current().add_pass()
-        client = model_registry.get_client(_model, state.openai_client)
+        client = model_registry.get_client(_model, state.openai_client, persona=persona)
         return client.chat.completions.create(**args)
 
     # One extra iteration is reserved for a verify->refine round only: a draft produced
@@ -3694,7 +3694,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
             args["top_logprobs"] = 5
         args = model_registry.shape_chat_args(_model, args)
         llm_usage.current().add_pass()
-        client = model_registry.get_client(_model, state.openai_client)
+        client = model_registry.get_client(_model, state.openai_client, persona=persona)
         return client.chat.completions.create(**args)
 
     # One extra iteration is reserved for a verify->refine round only: a draft produced
