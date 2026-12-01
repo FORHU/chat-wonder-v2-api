@@ -8,6 +8,19 @@ from korean_law_mcp.client import KoreanLawMcpClient, KoreanLawMcpError
 
 
 class KoreanLawMcpClientTests(unittest.TestCase):
+    def test_nested_tool_arguments_are_scrubbed_before_transport(self):
+        client = KoreanLawMcpClient(url="http://localhost")
+        response = MagicMock()
+        response.json.return_value = {"jsonrpc": "2.0", "id": 1, "result": {"content": []}}
+        args = {"params": {"query": "tenant test@example.org 010-1234-5678",
+                           "facts": ["+82 10 1234 5678", "900101-1234567", "민법 제750조"]}}
+        with patch.object(client._session, "post", return_value=response) as post:
+            client.call_tool("execute_tool", args)
+        outgoing = post.call_args.kwargs["json"]["params"]["arguments"]["params"]
+        self.assertEqual(outgoing["query"], "tenant [redacted] [redacted]")
+        self.assertEqual(outgoing["facts"], ["[redacted]", "[redacted]", "민법 제750조"])
+        self.assertIn("test@example.org", args["params"]["query"])
+
     def test_call_tool_unwraps_json_content(self):
         client = KoreanLawMcpClient(url="https://mcp.gomdori.app/law")
         payload = {

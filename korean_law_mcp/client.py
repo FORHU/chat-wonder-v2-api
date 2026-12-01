@@ -18,6 +18,7 @@ import os
 from typing import Optional
 
 from mcp_client import McpClient, McpError
+from korean_law_mcp.privacy import scrub_arguments
 
 DEFAULT_URL = "https://mcp.gomdori.app/law"
 
@@ -42,7 +43,7 @@ class KoreanLawMcpClient(McpClient):
 
     def _call_tool_once(self, name: str, arguments: dict):
         try:
-            return super()._call_tool_once(name, arguments)
+            return super()._call_tool_once(name, scrub_arguments(arguments))
         except McpError as exc:
             raise KoreanLawMcpError(str(exc)) from exc
 
