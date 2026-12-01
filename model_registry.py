@@ -38,7 +38,8 @@ def model_permitted(persona: str | None, model: str) -> bool:
     site = current_routing_tenant()
     if is_deepseek_model(model) and (persona in _KR_SERVING_PERSONAS or site == "KR"):
         return False
-    return model in ai_model_policy.allowed(site, current_routing_audience())
+    return model in ai_model_policy.allowed(site, current_routing_audience(),
+                                           fresh=site == "PH" and is_deepseek_model(model))
 
 
 def resolve_model(persona, model):
