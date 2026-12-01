@@ -50,11 +50,10 @@ def _broadcast(**kwargs):
 # Provisional -- same posture as decisions_research.py's SECTION_HELPS_MIN/ACT_CENTRAL_MIN
 # ("provisional, not trusted as-is"). To be set from real comparison data, not guessed.
 MODEL_DECISION_CONFIDENCE_MIN = 0.5
-_KR_SAFE_MODEL = "gpt-5.6-luna"
 
 
 def permitted_default(persona: str, default_model: str) -> str:
-    return default_model if mr.model_permitted(persona, default_model) else _KR_SAFE_MODEL
+    return mr.resolve_model(persona, default_model)
 
 
 def _model_decision_timeout_s() -> float:

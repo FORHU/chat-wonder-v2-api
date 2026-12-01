@@ -98,6 +98,11 @@ def text_completion(client, **args):
         client = model_registry.get_client(model, client, persona=_PERSONAS[tier.tenant])
         args["model"] = model
         args = model_registry.shape_chat_args(model, args)
+    elif routing_overrides.current_routing_tenant():
+        model = model_registry.resolve_model(None, args.get("model"))
+        client = model_registry.get_client(model, client)
+        args["model"] = model
+        args = model_registry.shape_chat_args(model, args)
     return client.chat.completions.create(**args)
 
 

@@ -1,0 +1,14 @@
+name: Korean intake and model policy
+on: [pull_request, push]
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt httpx==0.27.2
+      - run: python -m unittest discover -s tests -p 'test_intake_kr_persona.py'
+      - run: python -m unittest discover -s tests -p 'test_ai_model_policy.py'

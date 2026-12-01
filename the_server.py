@@ -33,6 +33,7 @@ import model_registry
 import model_router
 import routing_overrides
 import tier_routing
+from kr_intake_guidance import intake_guidance
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Query, Header
 from starlette.websockets import WebSocketState
 from fastapi.middleware.cors import CORSMiddleware
@@ -596,6 +597,9 @@ async def startup_event():
     global _app_event_loop
     _app_event_loop = asyncio.get_event_loop()
     logging.info("Starting Chat Wonder v2...")
+    for key, value in os.environ.items():
+        if "CHAT_MODEL" in key and model_registry.is_deepseek_model(value):
+            logging.warning("%s requests DeepSeek; tenant and audience approval required", key)
     load_sessions_from_disk()
     Thread(target=cleanup_sessions, daemon=True).start()
     _load_user_functions(overwrite_globals=True)
@@ -2701,7 +2705,7 @@ def run_function_chain(state, messages: list, max_chains: int = 7, session_id: s
     _current_model = model
 
     def perform_chat(msgs):
-        _model = _current_model or _context.model
+        _model = model_registry.resolve_model(persona, _current_model or _context.model)
         args = {
             "model": _model,
             "messages": msgs,
@@ -3588,6 +3592,9 @@ def _uk_forced_first_tool(persona: str, state, query: str, tools) -> Optional[st
 
 
 def reason_loop(state, query: str, session_id: str = None, tools: list = None, addendum_override: str = None, persona: str = "auto"):
+    guidance = intake_guidance(persona, query)
+    if guidance:
+        return guidance
     messages = prepare_chat_messages(state, query, addendum_override=addendum_override, persona=persona)
     _broadcast_retrieval_context(state, tools, addendum_override, session_id, query=query, persona=persona)
     state.turn_tool_calls = 0
@@ -3682,7 +3689,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
     state.confidence_tokens = []
 
     def perform_chat(msgs):
-        _model = _current_model or _context.model
+        _model = model_registry.resolve_model(persona, _current_model or _context.model)
         args = {
             "model": _model,
             "messages": msgs,
@@ -3980,6 +3987,10 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
         yield f"[TRACE]{json.dumps({'id': _verify_step_id, 'phase': 'result', 'tool': 'self_check'})}[/TRACE]"
 
 async def streaming_reason_loop(state, query: str, session_id: str = None, tools: list = None, addendum_override: str = None, persona: str = "auto"):
+    guidance = intake_guidance(persona, query)
+    if guidance:
+        yield guidance
+        return
     messages = prepare_chat_messages(state, query, addendum_override=addendum_override, persona=persona)
     _broadcast_retrieval_context(state, tools, addendum_override, session_id, query=query, persona=persona)
     await asyncio.sleep(0)
