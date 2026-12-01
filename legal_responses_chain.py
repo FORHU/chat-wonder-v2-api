@@ -34,6 +34,7 @@ import decisions_research
 import llm_usage
 import routing_overrides
 import model_registry
+import ai_model_policy
 import model_router
 import tier_routing
 from legal_verify import DRAFT_DISCARD, Verifier, inject_verifier_feedback, verifier_trace_text
@@ -53,6 +54,9 @@ def create_response(client, **args):
     direct responses.create call is added anywhere else.
     """
     turn = llm_usage.current()  # captured now: a stream may be consumed on another thread
+    if model_registry.current_routing_tenant():
+        model = model_registry.resolve_model(None, args.get("model"))
+        args["model"] = ai_model_policy.FALLBACK if model_registry.is_deepseek_model(model) else model
     billed_call = tier_routing.authorize(args, responses=True)
     if billed_call:
         client = client.with_options(max_retries=0)
@@ -407,6 +411,8 @@ def run_function_chain_responses(
     _current_model = model
 
     def perform_responses_call(items):
+        nonlocal _current_model
+        _current_model = model_registry.resolve_model(persona, _current_model or _context.model)
         if model_registry.is_deepseek_model(_current_model):
             client = model_registry.get_client(_current_model, state.openai_client, persona=persona)
             chat_tools = tools if tools is not None else _context.fun_manifest
@@ -691,6 +697,8 @@ async def streaming_run_function_chain_responses(
     _current_model = model
 
     def perform_responses_call(items):
+        nonlocal _current_model
+        _current_model = model_registry.resolve_model(persona, _current_model or _context.model)
         if model_registry.is_deepseek_model(_current_model):
             client = model_registry.get_client(_current_model, state.openai_client, persona=persona)
             chat_tools = tools if tools is not None else _context.fun_manifest

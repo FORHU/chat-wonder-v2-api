@@ -30,6 +30,7 @@ _logger = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 _CACHE = {}
 _TENANT = ContextVar("routing_tenant", default=None)
+_AUDIENCE = ContextVar("routing_audience", default=None)
 _SITES = {"KR", "PH", "UK"}
 _HAS_TENANT_SNAPSHOT = False
 _LAST_REFRESHED_AT: Optional[float] = None  # time.monotonic(), None until the first success
@@ -71,14 +72,23 @@ def bind_signed_tenant(header: Optional[str]):
     tenant = None
     key = os.getenv("CHAT_WONDER_API_KEY")
     parts = header.split(":") if isinstance(header, str) else []
-    if key and len(parts) == 4:
-        version, site, stamp, signature = parts
-        if version == "routing-v1" and site in _SITES and len(stamp) <= 12 and stamp.isascii() and stamp.isdecimal():
+    audience = None
+    v1 = len(parts) == 4 and parts[0] == "routing-v1"
+    v2 = len(parts) == 5 and parts[0] == "routing-v2" and parts[2] in ("clients", "lawyers")
+    if key and (v1 or v2):
+        site, stamp, signature = parts[1], parts[-2], parts[-1]
+        if site in _SITES and len(stamp) <= 12 and stamp.isascii() and stamp.isdecimal():
             if abs(time.time() - int(stamp)) <= 60:
-                expected = hmac.digest(key.encode(), ":".join(parts[:3]).encode(), "sha256").hex()
+                expected = hmac.digest(key.encode(), ":".join(parts[:-1]).encode(), "sha256").hex()
                 if signature.isascii() and hmac.compare_digest(expected, signature):
                     tenant = site
+                    audience = parts[2] if v2 else None
     _TENANT.set(tenant)
+    _AUDIENCE.set(audience)
+
+
+def current_routing_audience():
+    return _AUDIENCE.get()
 
 
 def current_routing_tenant() -> Optional[str]:

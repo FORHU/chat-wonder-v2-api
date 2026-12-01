@@ -93,9 +93,9 @@ class DecideTurnModelTests(unittest.TestCase):
         # gpt-5.6-luna requires /v1/responses for tools+reasoning (model_registry.ModelSpec).
         client = FakeDecisionsClient({0: 0.95})
         result = router.decide_turn_model(
-            client, "legal_uk", "gpt-4o", candidate_models=["gpt-5.6-luna"], query="q", require_responses_api_ok=True,
+            client, "legal_uk", "gpt-6-luna", candidate_models=["gpt-5.6-luna"], query="q", require_responses_api_ok=True,
         )
-        self.assertEqual(result["model"], "gpt-4o")
+        self.assertEqual(result["model"], "gpt-6-luna")
         self.assertEqual(result["decision_source"], "default")
         self.assertEqual(client.requests, [])
 
@@ -154,7 +154,7 @@ class ManualOverrideTests(unittest.TestCase):
 
         client = FakeDecisionsClient({0: 1.0})
         broadcasts = []
-        with patch("routing_overrides.get_override", side_effect=manual), patch("model_router._broadcast", side_effect=lambda **kw: broadcasts.append(kw)):
+        with patch("ai_model_policy.allowed", return_value={"deepseek-chat", "gpt-5.6-luna"}), patch("routing_overrides.get_override", side_effect=manual), patch("model_router._broadcast", side_effect=lambda **kw: broadcasts.append(kw)):
             result = router.decide_turn_model(client, "legal_uk", "gpt-5.6-luna", candidate_models=["gpt-6-luna"], query="q")
         self.assertEqual(result, {"model": "deepseek-chat", "decision_source": "manual", "confidence": None})
         self.assertEqual(client.requests, [])
@@ -164,13 +164,13 @@ class ManualOverrideTests(unittest.TestCase):
         def override(*_a, **_k):
             return {
                 "persona": "legal_uk", "routingMode": "MANUAL", "manualPinnedModel": "deepseek-chat",
-                "toolOverrides": {"legislation_search": "gpt-4o"}, "source": "cache",
+                "toolOverrides": {"legislation_search": "gpt-6-luna"}, "source": "cache",
             }
 
         client = FakeDecisionsClient({})
         with patch("routing_overrides.get_override", side_effect=override), patch("model_router._broadcast"):
             result = router.decide_tool_model(client, "legal_uk", "legislation_search", "gpt-5.6-luna", query="q")
-        self.assertEqual(result, {"model": "gpt-4o", "decision_source": "tool_override", "confidence": None})
+        self.assertEqual(result, {"model": "gpt-6-luna", "decision_source": "tool_override", "confidence": None})
         self.assertEqual(client.requests, [])
 
 

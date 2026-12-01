@@ -28,6 +28,12 @@ class TierTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.addCleanup(tier.bind, None)
         self.addCleanup(routing_overrides.bind_signed_tenant, None)
+        policy_fetch = patch("ai_model_policy._fetch", return_value={("PH", "lawyers"): model_registry.ai_model_policy.CATALOG})
+        policy_fetch.start()
+        self.addCleanup(policy_fetch.stop)
+        policy_expiry = patch("ai_model_policy._expires", 0)
+        policy_expiry.start()
+        self.addCleanup(policy_expiry.stop)
         routing_overrides.bind_signed_tenant(self.site_header("PH"))
         self.operations = []
 
@@ -35,7 +41,7 @@ class TierTests(unittest.TestCase):
         return hmac.digest(self.secret.encode(), payload.encode(), hashlib.sha256).hex()
 
     def site_header(self, site):
-        body = f"routing-v1:{site}:{self.now}"
+        body = f"routing-v2:{site}:lawyers:{self.now}"
         return f"{body}:{self.sign(body)}"
 
     def token(self, **extra):

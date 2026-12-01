@@ -40,7 +40,7 @@ class SupportsLogprobsTests(unittest.TestCase):
 class GetClientTests(unittest.TestCase):
     def test_non_deepseek_model_reuses_the_fallback_client(self):
         fallback = object()
-        self.assertIs(mr.get_client("gpt-4o", fallback), fallback)
+        self.assertIs(mr.get_client("gpt-5.6-luna", fallback), fallback)
 
     def test_deepseek_model_without_an_api_key_raises(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -49,6 +49,12 @@ class GetClientTests(unittest.TestCase):
 
     def test_deepseek_model_builds_and_caches_a_client(self):
         mr._deepseek_client = None
+        self.addCleanup(setattr, mr, "_deepseek_client", None)
+        with patch.object(mr.ai_model_policy, "allowed", return_value=mr.ai_model_policy.CATALOG), \
+             patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}), patch("model_registry.make_openai_client") as make:
+            first = mr.get_client("deepseek-chat", object())
+            self.assertIs(first, mr.get_client("deepseek-reasoner", object()))
+            make.assert_called_once()
 
     def test_kr_client_cannot_dispatch_deepseek_even_if_called_directly(self):
         with self.assertRaises(mr.DeepSeekBlockedError):
@@ -57,14 +63,6 @@ class GetClientTests(unittest.TestCase):
     def test_shared_auto_persona_cannot_dispatch_deepseek_even_if_called_directly(self):
         with self.assertRaises(mr.DeepSeekBlockedError):
             mr.get_client("deepseek-chat", object(), persona="auto")
-        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}), patch("model_registry.make_openai_client") as make:
-            make.return_value = "the-client"
-            first = mr.get_client("deepseek-chat", object())
-            second = mr.get_client("deepseek-reasoner", object())
-        self.assertEqual(first, "the-client")
-        self.assertIs(first, second)
-        make.assert_called_once()
-        mr._deepseek_client = None
 
 
 class ShapeChatArgsTests(unittest.TestCase):

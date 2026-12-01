@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import os
 import re
+import logging
+import ai_model_policy
 
 from llm_usage import make_openai_client
-from routing_overrides import current_routing_tenant
+from routing_overrides import current_routing_tenant, current_routing_audience
 
 _DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 _deepseek_client = None
@@ -33,8 +35,17 @@ def is_deepseek_model(model: str) -> bool:
 
 
 def model_permitted(persona: str | None, model: str) -> bool:
-    return not (is_deepseek_model(model) and
-                (persona in _KR_SERVING_PERSONAS or current_routing_tenant() == "KR"))
+    site = current_routing_tenant()
+    if is_deepseek_model(model) and (persona in _KR_SERVING_PERSONAS or site == "KR"):
+        return False
+    return model in ai_model_policy.allowed(site, current_routing_audience())
+
+
+def resolve_model(persona, model):
+    if model_permitted(persona, model):
+        return model
+    logging.warning("policy_blocked tenant=%s persona=%s", current_routing_tenant(), persona)
+    return ai_model_policy.FALLBACK
 
 
 def supports_logprobs(model: str) -> bool:
@@ -63,7 +74,7 @@ def get_client(model: str, fallback_client, *, persona: str | None = None):
     Only a deepseek-* model id gets routed to a separate client, built once
     and cached, so repeated calls don't re-authenticate."""
     if not model_permitted(persona, model):
-        raise DeepSeekBlockedError(f"model_registry: {persona} cannot dispatch a DeepSeek model.")
+        raise DeepSeekBlockedError("Model is unavailable under the current provider policy.")
     if not is_deepseek_model(model):
         return fallback_client
     global _deepseek_client

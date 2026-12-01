@@ -10,6 +10,7 @@ same way it reaches legal_kr. Wiring-only tests: no OpenAI call, no live data.
 import os
 import re
 import unittest
+import asyncio
 from unittest.mock import patch
 
 import the_server as srv
@@ -71,7 +72,7 @@ class IntakeKrRoutingTests(unittest.TestCase):
         # legal_kr's applied-analysis tools: intake informs, it never builds an argument.
         for tool in ("legal_research", "legal_analysis", "discover_tools_kr", "execute_tool_kr"):
             self.assertNotIn(tool, names)
-        # KR lawyers don't take client requests yet, so find_lawyer could only return nobody.
+        # The client selects a lawyer from the case, outside this persona.
         self.assertNotIn("find_lawyer", names)
         # Same reason as the UK intake: no scope check without sync_active_case_documents.
         self.assertNotIn("get_case_document", names)
@@ -105,9 +106,19 @@ class IntakeKrPromptTests(unittest.TestCase):
         self.assertIn("NEVER send `uk_jurisdiction` or `outside_uk`", self.flat)
         self.assertIn('Ignore any "Part of the UK" line', self.flat)
 
-    def test_says_lawyer_matching_is_not_open_in_korea(self):
-        self.assertIn("isn't available in Korea yet", self.flat)
-        self.assertIn("Never name, recommend or describe a specific lawyer", self.flat)
+    def test_describes_client_choice_and_direct_fees(self):
+        self.assertIn("chooses one lawyer and sends a request from their case", self.flat)
+        self.assertIn("agree any fee directly", self.flat)
+
+    def test_outcome_and_urgency_examples_reach_the_active_persona(self):
+        for question in ("Should I sue?", "What is my deadline?", "Will I win?", "How much will I get?"):
+            with self.subTest(question=question):
+                _, _, _, prompt = srv.process_persona("[intake] " + question, "KR")
+                instructions = " ".join(prompt.split())
+                self.assertIn("predict a win or loss", instructions)
+                self.assertIn("discuss the decision with a lawyer", instructions)
+                self.assertIn("contact a lawyer right away", instructions)
+                self.assertIn("local emergency authorities immediately", instructions)
 
     def test_replies_in_the_users_language(self):
         self.assertIn("Reply in the language the user writes in", self.flat)
@@ -153,6 +164,22 @@ class IntakeKrDownstreamTests(unittest.TestCase):
 
 
 class IntakeKrLanguageTests(unittest.TestCase):
+    def test_case_specific_requests_redirect_in_http_and_streaming_intake(self):
+        async def streamed(question):
+            return "".join([part async for part in srv.streaming_reason_loop(
+                srv.ChatState(), question, persona="intake_kr")])
+
+        for question, expected in (
+            ("Will I win?", "ask a lawyer"), ("What damages will I win?", "ask a lawyer"),
+            ("Should I sue?", "ask a lawyer"), ("What is my deadline?", "ask a lawyer"),
+            ("I received a police summons.", "right away"), ("I am in immediate danger", "emergency"),
+            ("제가 이길 수 있을까요?", "변호사"), ("내일 제출 기한이에요", "지금 변호사"),
+        ):
+            with self.subTest(question=question):
+                answer = srv.reason_loop(srv.ChatState(), question, persona="intake_kr")
+                self.assertIn(expected, answer)
+                self.assertEqual(asyncio.run(streamed(question)), answer)
+
     def _language_line(self, persona, query, state=None):
         messages = srv.prepare_chat_messages(state or srv.ChatState(), query, addendum_override="x", persona=persona)
         return re.search(r"respond in the `([a-z]+)`-locale", messages[1]["content"]).group(1)

@@ -69,14 +69,12 @@ class GetOverrideTests(unittest.TestCase):
                 ro.bind_signed_tenant(claims + ":" + signature)
                 turn = model_router.decide_turn_model(None, "legal", model)
                 tool = model_router.decide_tool_model(None, "legal", "lookup", model)
-                expected = allowed if site == "KR" else model
-                self.assertEqual(turn["model"], expected)
-                self.assertEqual(tool["model"], expected)
-                if site == "KR":
-                    with self.assertRaises(model_registry.DeepSeekBlockedError):
-                        model_registry.get_client(model, object())
-                    auto = model_router.decide_turn_model(None, "unconfigured", model, candidate_models=[model])
-                    self.assertEqual(auto["model"], allowed)
+                self.assertEqual(turn["model"], allowed)
+                self.assertEqual(tool["model"], allowed)
+                with self.assertRaises(model_registry.DeepSeekBlockedError):
+                    model_registry.get_client(model, object())
+                auto = model_router.decide_turn_model(None, "unconfigured", model, candidate_models=[model])
+                self.assertEqual(auto["model"], allowed)
 
     def test_each_signed_tenant_reads_its_own_shared_persona_and_tools(self):
         now = int(time.time())
