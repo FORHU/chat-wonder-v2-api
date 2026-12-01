@@ -31,14 +31,28 @@ def _fetch():
             models = row[audience]
             if not isinstance(models, list) or FALLBACK not in models:
                 raise ValueError("Invalid model policy")
-            result[row["tenant"], audience] = CATALOG.intersection(models)
+            approved = CATALOG.intersection(models)
+            if row["tenant"] == "PH":
+                # A pre-notice API can still return a legacy DeepSeek pin during a rolling upgrade.
+                active = {n.get("model") for n in row.get("deepSeekNotices", [])
+                          if isinstance(n, dict) and n.get("audience") == audience and n.get("active") is True}
+                approved = approved.intersection(OPENAI | active)
+            result[row["tenant"], audience] = approved
     return result
 
 
-def allowed(site, audience):
+def allowed(site, audience, *, fresh=False):
     global _snapshot, _expires
     if not site or not audience:
         return OPENAI
+    if fresh:
+        # A provider approval may be withdrawn at any time. Never route PH data to
+        # DeepSeek based on an old positive cached decision or a failed refresh.
+        try:
+            return _fetch().get((site, audience), OPENAI)
+        except (OSError, ValueError, TypeError, KeyError):
+            logging.warning("AI model policy unavailable; using OpenAI defaults")
+            return OPENAI
     with _lock:
         if time.monotonic() >= _expires:
             try:

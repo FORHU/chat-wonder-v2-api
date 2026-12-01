@@ -45,3 +45,29 @@ class ModelPolicyTests(unittest.TestCase):
             policy._expires = 0
             self.assertFalse(registry.model_permitted("intake", "deepseek-reasoner"))
             self.assertTrue(registry.model_permitted("intake", policy.FALLBACK))
+
+    def test_ph_deepseek_rechecks_every_decision_and_fails_closed_on_outage(self):
+        routing.bind_signed_tenant(self.header("PH", "lawyers"))
+        policy._snapshot = {("PH", "lawyers"): policy.CATALOG}
+        policy._expires = time.monotonic() + 30
+        with patch.object(policy, "_fetch", side_effect=[dict(policy._snapshot), {}, OSError()]):
+            self.assertTrue(registry.model_permitted("legal", "deepseek-chat"))
+            self.assertFalse(registry.model_permitted("legal", "deepseek-chat"))
+            self.assertFalse(registry.model_permitted("legal", "deepseek-chat"))
+
+    def test_old_api_ph_approval_and_pending_notice_are_ignored(self):
+        import io
+        import json
+        from unittest.mock import Mock
+
+        row = {"tenant": "PH", "clients": list(policy.CATALOG), "lawyers": list(policy.CATALOG)}
+        opener = Mock()
+        with patch.dict(os.environ, {"ILOVELAWYER_API_BASE": "http://localhost"}), \
+                patch("urllib.request.build_opener", return_value=opener):
+            for active in [None, False, True]:
+                if active is not None:
+                    row["deepSeekNotices"] = [{"audience": "lawyers", "model": "deepseek-chat", "active": active}]
+                opener.open.return_value = io.BytesIO(json.dumps({"policies": [row]}).encode())
+                result = policy._fetch()
+                self.assertEqual("deepseek-chat" in result["PH", "lawyers"], bool(active))
+                self.assertNotIn("deepseek-chat", result["PH", "clients"])
