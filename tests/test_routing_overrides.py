@@ -5,6 +5,8 @@ its own, ahead of model_router.py landing.
 """
 
 import json
+import hmac
+import time
 import os
 import unittest
 import urllib.error
@@ -50,6 +52,28 @@ class GetOverrideTests(unittest.TestCase):
         self.assertEqual(result["routingMode"], "MANUAL")
         self.assertEqual(result["manualPinnedModel"], "gpt-6-luna")
         self.assertEqual(result["source"], "cache")
+
+    def test_each_signed_tenant_reads_its_own_shared_persona_and_tools(self):
+        now = int(time.time())
+        def token(site, stamp=now):
+            claims = f"routing-v1:{site}:{stamp}"
+            return claims + ":" + hmac.digest(os.environ["CHAT_WONDER_API_KEY"].encode(), claims.encode(), "sha256").hex()
+
+        def row(model):
+            return {"persona": "auto", "routingMode": "MANUAL", "manualPinnedModel": model, "toolOverrides": {"search": model}}
+
+        snapshot = {"overrides": [row("legacy")], "tenantOverrides": [
+            {**row("ph-model"), "tenantCode": "PH"}, {**row("kr-model"), "tenantCode": "KR"}]}
+        self.addCleanup(ro.bind_signed_tenant, None)
+        with patch.object(ro, "_fetch_overrides", return_value=snapshot):
+            for site in ("PH", "KR"):
+                ro.bind_signed_tenant(token(site))
+                self.assertEqual(ro.get_override("auto")["toolOverrides"]["search"], site.lower() + "-model")
+            ro.bind_signed_tenant(token("UK"))
+            self.assertEqual(ro.get_override("auto")["source"], "env")
+            for invalid in (None, token("KR").replace(":KR:", ":PH:"), token("PH", now - 3600)):
+                ro.bind_signed_tenant(invalid)
+                self.assertEqual(ro.get_override("auto")["manualPinnedModel"], "legacy")
 
     def test_does_not_refetch_within_the_ttl(self):
         rows = [{"persona": "legal_uk", "routingMode": "AUTO", "manualPinnedModel": None, "toolOverrides": None}]
