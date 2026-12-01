@@ -167,7 +167,7 @@ def record_response_event(turn: TurnUsage, event: Any) -> None:
         pass
 
 
-def _tracked_stream(stream, turn: TurnUsage, requested_model: Optional[str]):
+def _tracked_stream(stream, turn: TurnUsage, requested_model: Optional[str], billed_call=None):
     """Yield the stream unchanged, except a usage-only chunk with no real content.
 
     OpenAI's include_usage sends usage on its own trailing chunk with empty `choices` --
@@ -179,33 +179,44 @@ def _tracked_stream(stream, turn: TurnUsage, requested_model: Optional[str]):
     only an empty-choices chunk is ever withheld from the caller.
     """
     model = requested_model
+    last_usage = None
     for chunk in stream:
         model = _get(chunk, "model") or model
         usage = _get(chunk, "usage")
         if usage is not None:
-            turn.add(usage, model)
+            last_usage = usage
             if not _get(chunk, "choices"):
                 continue
         yield chunk
+    if last_usage is not None:
+        if billed_call:
+            billed_call.settle(last_usage, model)
+        turn.add(last_usage, model)
 
 
 class _CompletionsProxy:
-    def __init__(self, inner):
+    def __init__(self, inner, client):
         self._inner = inner
+        self._client = client
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
 
     def create(self, *args, **kwargs):
+        import tier_routing
         turn = current()  # captured now: the stream may be consumed on another thread
         streaming = bool(kwargs.get("stream"))
-        if streaming and "stream_options" not in kwargs:
+        if streaming and ("stream_options" not in kwargs or tier_routing.active()):
             kwargs["stream_options"] = {"include_usage": True}
-        result = self._inner.create(*args, **kwargs)
+        billed_call = tier_routing.authorize(kwargs, responses=False)
+        endpoint = self._client.with_options(max_retries=0).chat.completions if billed_call else self._inner
+        result = endpoint.create(*args, **kwargs)
+        if billed_call and not streaming:
+            billed_call.settle(_get(result, "usage"), _get(result, "model"))
         try:
             if streaming:
                 if (kwargs.get("stream_options") or {}).get("include_usage"):
-                    return _tracked_stream(result, turn, kwargs.get("model"))
+                    return _tracked_stream(result, turn, kwargs.get("model"), billed_call)
                 return result
             turn.add(_get(result, "usage"), _get(result, "model") or kwargs.get("model"))
         except Exception:
@@ -214,9 +225,9 @@ class _CompletionsProxy:
 
 
 class _ChatProxy:
-    def __init__(self, inner):
+    def __init__(self, inner, client):
         self._inner = inner
-        self.completions = _CompletionsProxy(inner.completions)
+        self.completions = _CompletionsProxy(inner.completions, client)
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -227,7 +238,7 @@ class UsageTrackingOpenAI:
 
     def __init__(self, client):
         self._client = client
-        self.chat = _ChatProxy(client.chat)
+        self.chat = _ChatProxy(client.chat, client)
 
     def __getattr__(self, name):
         return getattr(self._client, name)

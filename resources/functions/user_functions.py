@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.error
 from datetime import datetime, date
 from llm_usage import make_openai_client
+import tier_routing
 
 # Simple in-memory cache with TTL
 _search_cache = {}
@@ -2051,7 +2052,8 @@ def generate_legal_document_uk(document_type: str, details: dict = None, format:
 
     client = make_openai_client(api_key=os.getenv("OPENAI_API_KEY"))
     try:
-        response = client.chat.completions.create(
+        response = tier_routing.text_completion(
+            client,
             model="gpt-4o",
             messages=[
                 {"role": "system", "content": UK_FIXED_FORM_SYSTEM_PROMPT},
@@ -2139,7 +2141,8 @@ Write the full document now — not an outline, not a summary of what it should 
 
     client = make_openai_client(api_key=os.getenv("OPENAI_API_KEY"))
     try:
-        response = client.chat.completions.create(
+        response = tier_routing.text_completion(
+            client,
             model="gpt-4o",
             messages=[
                 {"role": "system", "content": UK_DRAFTER_SYSTEM_PROMPT},
@@ -2186,7 +2189,8 @@ def get_legal_recommendation(legal_issue: str, user_context: str = None) -> dict
     )
 
     try:
-        response = client.chat.completions.create(
+        response = tier_routing.text_completion(
+            client,
             model="gpt-4o",
             messages=[
                 {
@@ -2302,6 +2306,8 @@ def analyze_document(s3_key: str, filename: str = None) -> dict:
                 return {"success": False, "error": f"Failed to parse Excel file: {e}"}
 
         elif ext in (".mp3", ".wav", ".m4a", ".mp4"):
+            if tier_routing.active():
+                return {"success": False, "error": "The selected tier model requires a text transcript."}
             api_key = os.getenv("OPENAI_API_KEY")
             if not api_key:
                 return {"success": False, "error": "OpenAI API key required for audio transcription."}
@@ -2389,7 +2395,8 @@ def analyze_document(s3_key: str, filename: str = None) -> dict:
         if truncated:
             text_for_ai += f"\n\n[Note: Document truncated — only the first {CHAR_LIMIT:,} characters were analyzed.]"
 
-        response = client.chat.completions.create(
+        response = tier_routing.text_completion(
+            client,
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -2488,6 +2495,8 @@ def _uk_extract_document_text(path: str, fname: str, contents: bytes) -> dict:
         except Exception as e:
             return {"error": f"Failed to parse Excel file: {e}"}
     if ext in (".mp3", ".wav", ".m4a", ".mp4", ".png", ".jpg", ".jpeg", ".webp", ".heic"):
+        if tier_routing.active():
+            return {"error": "The selected tier model requires extracted document text."}
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
             return {"error": "OpenAI API key required for audio transcription and image OCR."}
@@ -2809,7 +2818,8 @@ def generate_legal_document(document_type: str, details: dict = None, format: st
     client = make_openai_client(api_key=os.getenv("OPENAI_API_KEY"))
     try:
         prompt = template["prompt"].format(**filled)
-        response = client.chat.completions.create(
+        response = tier_routing.text_completion(
+            client,
             model="gpt-4o",
             messages=[
                 {
@@ -2944,7 +2954,8 @@ Leave blanks (___) only for information that was not provided above — never le
 
     client = make_openai_client(api_key=os.getenv("OPENAI_API_KEY"))
     try:
-        response = client.chat.completions.create(
+        response = tier_routing.text_completion(
+            client,
             model="gpt-4o",
             messages=[
                 {

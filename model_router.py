@@ -34,6 +34,7 @@ from typing import Dict, List, Optional
 import decisions_research as dr
 import model_registry as mr
 import routing_overrides as ro
+import tier_routing
 
 _logger = logging.getLogger(__name__)
 
@@ -122,6 +123,11 @@ def decide_turn_model(
     MANUAL override (if any) always wins over them. Broadcasts the outcome either way
     (the_server.broadcast_model_decision) so it's visible on the live trace even when nothing
     changed."""
+    tier_model = tier_routing.selected(persona)
+    if tier_model:
+        _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=tier_model,
+                   decision_source="tier", session_id=session_id)
+        return _decision_result(tier_model, "tier", None)
     safe_default = permitted_default(persona, default_model)
     override = ro.get_override(persona)
     if override.get("routingMode") == "MANUAL" and override.get("manualPinnedModel"):
@@ -169,6 +175,11 @@ def decide_tool_model(
     """CW-7. A tool-specific pin in the persona's override always wins; otherwise identical
     precedence to decide_turn_model, gated by MODEL_SENSITIVE_TOOLS (empty by default -- an
     unflagged tool makes zero Decisions API calls, zero latency/cost, by construction)."""
+    tier_model = tier_routing.selected(persona)
+    if tier_model:
+        _broadcast(persona=persona, decision_kind="tool", from_model=default_model, to_model=tier_model,
+                   decision_source="tier", session_id=session_id, tool_name=tool_name)
+        return _decision_result(tier_model, "tier", None)
     safe_default = permitted_default(persona, default_model)
     override = ro.get_override(persona)
     tool_overrides = override.get("toolOverrides") or {}
