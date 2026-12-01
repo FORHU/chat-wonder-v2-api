@@ -4193,7 +4193,8 @@ async def get_new_session_id():
 
 
 @app.post("/chat")
-def chat(request: ChatRequest):
+def chat(request: ChatRequest, x_routing_tenant: Optional[str] = Header(default=None)):
+    routing_overrides.bind_signed_tenant(x_routing_tenant)
     llm_usage.start_turn()
     _t_start = time.time()
     session_id = request.session_id
@@ -4721,6 +4722,7 @@ async def _send_usage(websocket, session_id):
 
 @app.websocket("/chat-stream")
 async def chat_stream(websocket: WebSocket):
+    routing_overrides.bind_signed_tenant(websocket.headers.get("x-routing-tenant"))
     await websocket.accept()
     try:
         while True:

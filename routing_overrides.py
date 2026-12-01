@@ -15,18 +15,23 @@ persona's env vars.
 """
 
 import json
+import hmac
+from contextvars import ContextVar
 import logging
 import os
 import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Dict, Optional
+from typing import Optional
 
 _logger = logging.getLogger(__name__)
 
 _LOCK = threading.Lock()
-_CACHE: Dict[str, dict] = {}
+_CACHE = {}
+_TENANT = ContextVar("routing_tenant", default=None)
+_SITES = {"KR", "PH", "UK"}
+_HAS_TENANT_SNAPSHOT = False
 _LAST_REFRESHED_AT: Optional[float] = None  # time.monotonic(), None until the first success
 _LAST_ERROR: Optional[str] = None
 
@@ -46,7 +51,7 @@ def _is_stale(now: float) -> bool:
     return now - _LAST_REFRESHED_AT >= _cache_ttl_s()
 
 
-def _fetch_overrides() -> list:
+def _fetch_overrides() -> dict:
     """One GET to ilovelawyer-api's chat-wonder-facing read route. Raises on any failure --
     callers decide what "failure" means (fail open to the last snapshot)."""
     base = (os.getenv("ILOVELAWYER_API_BASE") or "").rstrip("/")
@@ -55,28 +60,45 @@ def _fetch_overrides() -> list:
         raise RuntimeError("ILOVELAWYER_API_BASE is not set")
     if not api_key:
         raise RuntimeError("CHAT_WONDER_API_KEY is not set")
-    req = urllib.request.Request(f"{base}/api/persona-routing", headers={"x-api-key": api_key})
+    req = urllib.request.Request(f"{base}/api/persona-routing?tenantScoped=1", headers={"x-api-key": api_key})
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return data.get("overrides") or []
+    return data
+
+
+def bind_signed_tenant(header: Optional[str]):
+    """Bind one API-authenticated tenant for this HTTP request or WebSocket connection."""
+    tenant = None
+    key = os.getenv("CHAT_WONDER_API_KEY")
+    parts = header.split(":") if isinstance(header, str) else []
+    if key and len(parts) == 4:
+        version, site, stamp, signature = parts
+        if version == "routing-v1" and site in _SITES and len(stamp) <= 12 and stamp.isascii() and stamp.isdecimal():
+            if abs(time.time() - int(stamp)) <= 60:
+                expected = hmac.digest(key.encode(), ":".join(parts[:3]).encode(), "sha256").hex()
+                if signature.isascii() and hmac.compare_digest(expected, signature):
+                    tenant = site
+    _TENANT.set(tenant)
 
 
 def refresh(force: bool = False) -> bool:
     """Refreshes the cache now, regardless of TTL when `force` is set. Returns whether the
     refresh succeeded. On failure, the previous snapshot (if any) is left untouched."""
-    global _LAST_REFRESHED_AT, _LAST_ERROR
+    global _LAST_REFRESHED_AT, _LAST_ERROR, _HAS_TENANT_SNAPSHOT
     try:
-        rows = _fetch_overrides()
+        payload = _fetch_overrides()
+        rows = {(None, row["persona"]): row for row in payload["overrides"]}
+        for row in payload.get("tenantOverrides", []):
+            if row["tenantCode"] in _SITES:
+                rows[(row["tenantCode"], row["persona"])] = row
     except Exception as e:  # noqa: BLE001 -- any failure here must never surface to the caller
         _LAST_ERROR = str(e)
         _logger.warning("persona routing override refresh failed, keeping last-known snapshot: %s", e)
         return False
     with _LOCK:
         _CACHE.clear()
-        for row in rows:
-            persona = row.get("persona")
-            if persona:
-                _CACHE[persona] = row
+        _CACHE.update(rows)
+        _HAS_TENANT_SNAPSHOT = "tenantOverrides" in payload
         _LAST_REFRESHED_AT = time.monotonic()
     _LAST_ERROR = None
     return True
@@ -127,7 +149,8 @@ def get_override(persona: str) -> dict:
         return {"persona": persona, "routingMode": "AUTO", "manualPinnedModel": None, "toolOverrides": None, "source": "env"}
     _ensure_fresh()
     with _LOCK:
-        row = _CACHE.get(persona)
+        key = (_TENANT.get() if _HAS_TENANT_SNAPSHOT else None, persona)
+        row = _CACHE.get(key)
     if row is not None:
         return {**row, "source": "cache"}
     return _env_fallback(persona)
@@ -139,8 +162,10 @@ def last_refresh_error() -> Optional[str]:
 
 
 def _reset_for_tests() -> None:
-    global _LAST_REFRESHED_AT, _LAST_ERROR
+    global _LAST_REFRESHED_AT, _LAST_ERROR, _HAS_TENANT_SNAPSHOT
     with _LOCK:
         _CACHE.clear()
+        _HAS_TENANT_SNAPSHOT = False
+    _TENANT.set(None)
     _LAST_REFRESHED_AT = None
     _LAST_ERROR = None
