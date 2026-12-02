@@ -55,6 +55,17 @@ class GetOverrideTests(unittest.TestCase):
         self.assertEqual(result["manualPinnedModel"], "gpt-6-luna")
         self.assertEqual(result["source"], "cache")
 
+    def test_surfaces_reasoning_effort_from_a_cached_row(self):
+        rows = [{"persona": "legal", "routingMode": "AUTO", "manualPinnedModel": None, "toolOverrides": None, "reasoningEffort": "high"}]
+        with patch("urllib.request.urlopen", _fake_urlopen(rows)):
+            result = ro.get_override("legal")
+        self.assertEqual(result["reasoningEffort"], "high")
+
+    def test_env_fallback_has_no_reasoning_effort(self):
+        with patch("urllib.request.urlopen", _fake_urlopen([])):
+            result = ro.get_override("stylist")
+        self.assertIsNone(result["reasoningEffort"])
+
     def test_signed_tenant_controls_turn_tool_and_dispatch_for_a_shared_persona(self):
         model = "provider/DeepSeek:deepseek-chat"
         allowed = "gpt-5.6-luna"
@@ -92,11 +103,30 @@ class GetOverrideTests(unittest.TestCase):
             for site in ("PH", "KR"):
                 ro.bind_signed_tenant(token(site))
                 self.assertEqual(ro.get_override("auto")["toolOverrides"]["search"], site.lower() + "-model")
+            # UK has no tenant-specific row in this snapshot -- it now inherits the global
+            # "legacy" row instead of falling all the way to env vars (A3 fix).
             ro.bind_signed_tenant(token("UK"))
-            self.assertEqual(ro.get_override("auto")["source"], "env")
+            uk_override = ro.get_override("auto")
+            self.assertEqual(uk_override["source"], "cache")
+            self.assertEqual(uk_override["manualPinnedModel"], "legacy")
             for invalid in (None, token("KR").replace(":KR:", ":PH:"), token("PH", now - 3600)):
                 ro.bind_signed_tenant(invalid)
                 self.assertEqual(ro.get_override("auto")["manualPinnedModel"], "legacy")
+
+    def test_tenant_with_no_row_and_no_global_row_still_falls_back_to_env(self):
+        now = int(time.time())
+        def token(site):
+            claims = f"routing-v1:{site}:{now}"
+            return claims + ":" + hmac.digest(os.environ["CHAT_WONDER_API_KEY"].encode(), claims.encode(), "sha256").hex()
+
+        snapshot = {"overrides": [], "tenantOverrides": [
+            {"persona": "legal_uk", "routingMode": "MANUAL", "manualPinnedModel": "other-model",
+             "toolOverrides": None, "tenantCode": "PH"}]}
+        self.addCleanup(ro.bind_signed_tenant, None)
+        with patch.object(ro, "_fetch_overrides", return_value=snapshot):
+            ro.bind_signed_tenant(token("UK"))
+            result = ro.get_override("legal_uk")
+        self.assertEqual(result["source"], "env")
 
     def test_does_not_refetch_within_the_ttl(self):
         rows = [{"persona": "legal_uk", "routingMode": "AUTO", "manualPinnedModel": None, "toolOverrides": None}]

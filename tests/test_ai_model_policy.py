@@ -38,12 +38,13 @@ class ModelPolicyTests(unittest.TestCase):
             self.assertFalse(registry.model_permitted("intake", "gpt-5.6-terra"))
             self.assertFalse(registry.model_permitted("intake", "unknown"))
 
-    def test_outage_after_expiry_discards_external_provider_approval(self):
+    def test_uk_deepseek_is_blocked_even_when_policy_advertises_it(self):
         routing.bind_signed_tenant(self.header("UK", "clients"))
-        with patch.object(policy, "_fetch", side_effect=[{("UK", "clients"): policy.CATALOG}, OSError()]):
-            self.assertTrue(registry.model_permitted("intake", "deepseek-reasoner"))
-            policy._expires = 0
+        # The API may briefly advertise a stale approval during a rolling deployment, but
+        # UK is an unconditional DeepSeek lockout and must never consult that approval.
+        with patch.object(policy, "_fetch", return_value={("UK", "clients"): policy.CATALOG}) as fetch:
             self.assertFalse(registry.model_permitted("intake", "deepseek-reasoner"))
+            fetch.assert_not_called()
             self.assertTrue(registry.model_permitted("intake", policy.FALLBACK))
 
     def test_ph_deepseek_rechecks_every_decision_and_fails_closed_on_outage(self):

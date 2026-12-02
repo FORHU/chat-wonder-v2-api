@@ -164,6 +164,23 @@ class IntakeWiringTests(unittest.TestCase):
             _model, effort = srv._intake_model_override("intake")
             self.assertEqual(effort, "none")
 
+    def test_an_admin_configured_reasoning_effort_override_wins_over_the_env_var(self):
+        override = {"persona": "intake", "routingMode": "AUTO", "manualPinnedModel": None, "toolOverrides": None, "reasoningEffort": "high"}
+        with patch("routing_overrides.get_override", return_value=override), \
+             patch.dict(os.environ, {"LEGAL_USE_RESPONSES_API": "true", "INTAKE_REASONING_EFFORT": "low"}):
+            _model, effort = srv._intake_model_override("intake")
+        self.assertEqual(effort, "high")
+
+    def test_an_admin_configured_reasoning_effort_override_is_still_forced_to_none_off_responses_api(self):
+        # The override must never break the Chat-Completions-plus-tools 400 the module
+        # docstring documents -- it degrades to "none" on the Chat Completions path exactly
+        # like the env var default does, regardless of what was configured.
+        override = {"persona": "intake", "routingMode": "AUTO", "manualPinnedModel": None, "toolOverrides": None, "reasoningEffort": "high"}
+        with patch("routing_overrides.get_override", return_value=override), \
+             patch.dict(os.environ, {"LEGAL_USE_RESPONSES_API": "false"}):
+            _model, effort = srv._intake_model_override("intake")
+        self.assertEqual(effort, "none")
+
     def test_the_prompt_tells_intake_to_create_the_case_from_what_it_already_knows(self):
         _persona, _cleaned, _tools, addendum = srv.process_persona("[intake] hello")
         self.assertIn("create_case", addendum)

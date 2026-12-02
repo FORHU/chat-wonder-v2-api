@@ -26,7 +26,10 @@ _deepseek_client = None
 # here — see confidence.py's module docstring for why this gap is the premise of that module,
 # not a bug to work around.
 _LOGPROB_CAPABLE_PREFIXES = ("gpt-4o", "gpt-4.1", "deepseek-chat")
-_KR_SERVING_PERSONAS = frozenset({"intake_kr", "legal_kr", "auto"})
+# "auto" (the generic fallback persona used for untagged chat on every tenant) does NOT belong
+# here -- it is not Korean-specific, and was only added by a since-reverted misreading of what
+# "auto" means. KR and UK are blocked outright below via `site`, independent of persona.
+_DEEPSEEK_BLOCKED_PERSONAS = frozenset({"intake_kr", "legal_kr"})
 _DEEPSEEK_ID = re.compile(r"(?:^|[/:])deepseek(?:[-/:.]|$)", re.IGNORECASE)
 
 
@@ -36,7 +39,7 @@ def is_deepseek_model(model: str) -> bool:
 
 def model_permitted(persona: str | None, model: str) -> bool:
     site = current_routing_tenant()
-    if is_deepseek_model(model) and (persona in _KR_SERVING_PERSONAS or site == "KR"):
+    if is_deepseek_model(model) and (persona in _DEEPSEEK_BLOCKED_PERSONAS or site in ("KR", "UK")):
         return False
     return model in ai_model_policy.allowed(site, current_routing_audience(),
                                            fresh=site == "PH" and is_deepseek_model(model))

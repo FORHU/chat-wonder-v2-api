@@ -122,7 +122,14 @@ def decide_turn_model(
     MANUAL override (if any) always wins over them. Broadcasts the outcome either way
     (the_server.broadcast_model_decision) so it's visible on the live trace even when nothing
     changed."""
-    tier_model = tier_routing.selected(persona)
+    try:
+        tier_model = tier_routing.selected(persona)
+    except tier_routing.TierRoutingError as e:
+        _logger.warning("tier_routing.selected failed for persona=%s, ignoring tier: %s", persona, e)
+        tier_model = None
+    except Exception as e:  # noqa: BLE001 -- fail open per this module's contract, but log loudly
+        _logger.error("tier_routing.selected raised an unexpected error for persona=%s, ignoring tier: %s", persona, e)
+        tier_model = None
     if tier_model:
         _broadcast(persona=persona, decision_kind="turn", from_model=default_model, to_model=tier_model,
                    decision_source="tier", session_id=session_id)
@@ -174,7 +181,14 @@ def decide_tool_model(
     """CW-7. A tool-specific pin in the persona's override always wins; otherwise identical
     precedence to decide_turn_model, gated by MODEL_SENSITIVE_TOOLS (empty by default -- an
     unflagged tool makes zero Decisions API calls, zero latency/cost, by construction)."""
-    tier_model = tier_routing.selected(persona)
+    try:
+        tier_model = tier_routing.selected(persona)
+    except tier_routing.TierRoutingError as e:
+        _logger.warning("tier_routing.selected failed for persona=%s, ignoring tier: %s", persona, e)
+        tier_model = None
+    except Exception as e:  # noqa: BLE001 -- fail open per this module's contract, but log loudly
+        _logger.error("tier_routing.selected raised an unexpected error for persona=%s, ignoring tier: %s", persona, e)
+        tier_model = None
     if tier_model:
         _broadcast(persona=persona, decision_kind="tool", from_model=default_model, to_model=tier_model,
                    decision_source="tier", session_id=session_id, tool_name=tool_name)

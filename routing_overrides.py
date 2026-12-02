@@ -146,6 +146,9 @@ def _env_fallback(persona: str) -> dict:
         "routingMode": mode,
         "manualPinnedModel": manual_pinned_model if mode == "MANUAL" else None,
         "toolOverrides": tool_overrides,
+        # No env var for this -- a persona falling back to env vars has never had an admin
+        # override of any kind, so there's nothing to carry reasoningEffort from either.
+        "reasoningEffort": None,
         "source": "env",
     }
 
@@ -161,11 +164,16 @@ def get_override(persona: str) -> dict:
     no cached row and no env vars set -- AUTO, nothing pinned. This module's whole design is
     fail-open; a crash here would instead fail the turn."""
     if not persona or not isinstance(persona, str):
-        return {"persona": persona, "routingMode": "AUTO", "manualPinnedModel": None, "toolOverrides": None, "source": "env"}
+        return {"persona": persona, "routingMode": "AUTO", "manualPinnedModel": None, "toolOverrides": None, "reasoningEffort": None, "source": "env"}
     _ensure_fresh()
     with _LOCK:
         key = (_TENANT.get() if _HAS_TENANT_SNAPSHOT else None, persona)
         row = _CACHE.get(key)
+        if row is None and key[0] is not None:
+            # A tenant with no override row of its own still inherits the global one, same as
+            # before tenant-scoping existed -- only a persona with no row at all (tenant or
+            # global) falls through to env vars.
+            row = _CACHE.get((None, persona))
     if row is not None:
         return {**row, "source": "cache"}
     return _env_fallback(persona)
