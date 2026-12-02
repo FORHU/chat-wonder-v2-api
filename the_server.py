@@ -18,7 +18,7 @@ import zipfile
 import tempfile
 import shutil
 from threading import Lock, Thread
-from typing import Optional, List
+from typing import Optional, List, Literal
 
 import dotenv
 import pandas as pd
@@ -496,6 +496,7 @@ async def scoped_trace_stream(session_id: str, x_api_key: Optional[str] = Header
 
 class ChatRequest(BaseModel):
     user_input: str = ""
+    response_format: Optional[Literal["json_object"]] = None
     case_id: Optional[str] = None
     # Locale the reply should be written in ("en", "tl", "ko"), decided upstream by
     # ilovelawyer-api's Jev triage and passed in rather than guessed here. When absent we fall
@@ -4266,7 +4267,44 @@ async def get_new_session_id():
 def chat(request: ChatRequest, x_routing_tenant: Optional[str] = Header(default=None)):
     routing_overrides.bind_signed_tenant(x_routing_tenant)
     tier_routing.bind(None)
+    if request.response_format == "json_object":
+        return _client_question_json(request)
     return _chat(request)
+
+
+def _client_question_json(request: ChatRequest):
+    """The client sends a complete planning prompt, independent of session history and tools."""
+    tenant = routing_overrides.current_routing_tenant()
+    if not tenant or tenant != request.jurisdiction or routing_overrides.current_routing_audience() != "clients":
+        raise HTTPException(status_code=403, detail="Signed client routing is required.")
+    state = get_session_state(request.session_id)
+    if not request.user_input.strip():
+        raise HTTPException(status_code=400, detail="User input is empty.")
+    if not _context.openai_api_key:
+        raise HTTPException(status_code=503, detail="Question planning is unavailable.")
+
+    llm_usage.start_turn()
+    persona = "intake_kr" if tenant == "KR" else "intake"
+    model, _ = _intake_model_override(persona, session_id=request.session_id)
+    try:
+        init_openai_client(state, _context.openai_api_key)
+        client = model_registry.get_client(model, state.openai_client, persona=persona)
+        args = model_registry.shape_chat_args(model, {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "Write the requested question plan as one JSON object."},
+                {"role": "user", "content": request.user_input},
+            ],
+            "response_format": {"type": "json_object"},
+        })
+        completion = client.chat.completions.create(**args)
+        text = completion.choices[0].message.content
+        if not isinstance(json.loads(text), dict):
+            raise ValueError("Expected a JSON object")
+    except Exception as exc:
+        logging.warning("Client question planning failed tenant=%s error_type=%s", tenant, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Could not generate a question plan.") from None
+    return {"response": text, "usage": llm_usage.current().to_dict()}
 
 
 @app.post("/chat/tier")

@@ -12,3 +12,4 @@ jobs:
       - run: pip install -r requirements.txt httpx==0.27.2
       - run: python -m unittest discover -s tests -p 'test_intake_kr_persona.py'
       - run: python -m unittest discover -s tests -p 'test_ai_model_policy.py'
+      - run: python -m unittest discover -s tests -p 'test_client_question_json.py'
