@@ -82,6 +82,24 @@ class TierTests(unittest.TestCase):
                 self.assertEqual(model_router.decide_turn_model(None, "legal", "default")["model"], expected)
                 self.assertEqual(model_router.decide_tool_model(None, "legal", "get_case", "default")["model"], expected)
 
+    def test_mismatched_persona_fails_open_instead_of_blocking_the_turn(self):
+        # Regression: tier_routing.selected() raises TierRoutingError when the bound tier's
+        # persona doesn't match the call's persona. model_router must fail open here (keep the
+        # default model), per this module's documented "any error means keep the default model,
+        # never block the turn" contract -- not let the exception propagate and 409 the turn.
+        tier.bind(self.token())  # bound to "legal" (PH's _PERSONAS entry)
+        with patch.object(routing_overrides, "get_override", return_value={
+            "routingMode": "AUTO", "manualPinnedModel": None, "toolOverrides": None,
+        }):
+            # Must not raise tier.TierRoutingError despite the bound tier being for "legal", not
+            # "intake" -- it should simply be ignored and fall through to the normal default.
+            turn_result = model_router.decide_turn_model(None, "intake", "gpt-5.6-luna")
+            self.assertEqual(turn_result["model"], "gpt-5.6-luna")
+            self.assertNotEqual(turn_result["decision_source"], "tier")
+            tool_result = model_router.decide_tool_model(None, "intake", "get_case", "gpt-5.6-luna")
+            self.assertEqual(tool_result["model"], "gpt-5.6-luna")
+            self.assertNotEqual(tool_result["decision_source"], "tier")
+
     def test_fail_closed_before_dispatch_and_dont_charge_missing_usage_as_zero(self):
         tier.bind(self.token())
         client = MagicMock()

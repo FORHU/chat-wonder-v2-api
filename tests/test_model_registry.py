@@ -60,9 +60,25 @@ class GetClientTests(unittest.TestCase):
         with self.assertRaises(mr.DeepSeekBlockedError):
             mr.get_client("deepseek-chat", object(), persona="intake_kr")
 
-    def test_shared_auto_persona_cannot_dispatch_deepseek_even_if_called_directly(self):
-        with self.assertRaises(mr.DeepSeekBlockedError):
-            mr.get_client("deepseek-chat", object(), persona="auto")
+    def test_auto_persona_can_dispatch_deepseek_when_policy_allows_it(self):
+        # "auto" is the generic fallback persona used for untagged chat on every tenant -- it is
+        # not Korean-specific, and must not be blocked just for being "auto" once the policy
+        # (ai_model_policy.allowed) itself says the model is fine for this tenant/audience.
+        mr._deepseek_client = None
+        self.addCleanup(setattr, mr, "_deepseek_client", None)
+        with patch.object(mr.ai_model_policy, "allowed", return_value=mr.ai_model_policy.CATALOG), \
+             patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}), patch("model_registry.make_openai_client"):
+            mr.get_client("deepseek-chat", object(), persona="auto")  # must not raise
+
+    def test_auto_persona_is_still_blocked_under_kr_or_uk(self):
+        # KR and UK block DeepSeek outright, independent of persona and independent of whatever
+        # ai_model_policy.allowed would otherwise say.
+        for site in ("KR", "UK"):
+            with self.subTest(site=site), \
+                 patch("model_registry.current_routing_tenant", return_value=site), \
+                 patch.object(mr.ai_model_policy, "allowed", return_value=mr.ai_model_policy.CATALOG):
+                with self.assertRaises(mr.DeepSeekBlockedError):
+                    mr.get_client("deepseek-chat", object(), persona="auto")
 
 
 class ShapeChatArgsTests(unittest.TestCase):

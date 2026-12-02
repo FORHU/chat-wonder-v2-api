@@ -3532,11 +3532,19 @@ def _legal_model_override(persona: str, state=None, query: str = "", session_id:
         return None, None, None, None
     use_responses = _legal_use_responses_api()
     suffix = "UK" if persona == "legal_uk" else ("KR" if persona == "legal_kr" else "PH")
-    # PH, UK, and KR are configured independently via *_PH / *_UK / *_KR env vars (empty counts as unset).
-    reasoning_effort = (
-        os.getenv(f"LEGAL_REASONING_EFFORT_{suffix}")
-        or ("low" if use_responses else "none")
-    )
+    _override = routing_overrides.get_override(persona)
+    # An admin-configured reasoningEffort wins over the env var default, but never over the
+    # Responses-API-or-none safety rule below -- a real effort value plus tools 400s on Chat
+    # Completions regardless of who configured it.
+    _override_effort = _override.get("reasoningEffort")
+    if _override_effort:
+        reasoning_effort = _override_effort if use_responses else "none"
+    else:
+        # PH, UK, and KR are configured independently via *_PH / *_UK / *_KR env vars (empty counts as unset).
+        reasoning_effort = (
+            os.getenv(f"LEGAL_REASONING_EFFORT_{suffix}")
+            or ("low" if use_responses else "none")
+        )
     # temperature is meaningless/rejected once real reasoning_effort is in play
     # on /v1/responses; only the Chat Completions fallback path uses it.
     temperature = None if (use_responses and reasoning_effort != "none") else float(os.getenv("LEGAL_TEMPERATURE", "0.2"))
@@ -3568,7 +3576,7 @@ def _legal_model_override(persona: str, state=None, query: str = "", session_id:
     # benchmark gate the plan requires before it's wired in. A MANUAL override is a
     # deterministic, zero-latency, zero-cost lookup, so it has no such gate.
     _decision = model_router.decide_turn_model(None, persona, _default_model, candidate_models=[], query=query, session_id=session_id)
-    llm_usage.current().set_routing_info(routing_overrides.get_override(persona).get("routingMode"), _decision["decision_source"])
+    llm_usage.current().set_routing_info(_override.get("routingMode"), _decision["decision_source"])
     return (
         _decision["model"],
         reasoning_effort,
@@ -3593,14 +3601,20 @@ def _intake_model_override(persona: str, session_id: str = None, query: str = ""
     """
     if persona not in INTAKE_PERSONAS:
         return None, None
-    # The "none" fallback must win whenever the Responses API is off, even if
-    # INTAKE_REASONING_EFFORT is configured — a real effort value plus tools is the exact
+    use_responses = _legal_use_responses_api()
+    _override = routing_overrides.get_override(persona)
+    # The "none" fallback must win whenever the Responses API is off, even for an
+    # admin-configured reasoningEffort override -- a real effort value plus tools is the exact
     # combination that gets rejected on /v1/chat/completions (see docstring above).
-    configured = os.getenv("INTAKE_REASONING_EFFORT")
-    reasoning_effort = (configured or "low") if _legal_use_responses_api() else "none"
+    _override_effort = _override.get("reasoningEffort")
+    if _override_effort:
+        reasoning_effort = _override_effort if use_responses else "none"
+    else:
+        configured = os.getenv("INTAKE_REASONING_EFFORT")
+        reasoning_effort = (configured or "low") if use_responses else "none"
     _default_model = os.getenv("INTAKE_CHAT_MODEL") or "gpt-5.6-luna"
     _decision = model_router.decide_turn_model(None, persona, _default_model, candidate_models=[], query=query, session_id=session_id)
-    llm_usage.current().set_routing_info(routing_overrides.get_override(persona).get("routingMode"), _decision["decision_source"])
+    llm_usage.current().set_routing_info(_override.get("routingMode"), _decision["decision_source"])
     return (
         _decision["model"],
         reasoning_effort,
