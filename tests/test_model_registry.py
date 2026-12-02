@@ -66,6 +66,25 @@ class GetClientTests(unittest.TestCase):
 
 
 class ShapeChatArgsTests(unittest.TestCase):
+    def test_tools_disable_reasoning_for_responses_only_models(self):
+        for model in ("gpt-5.6-luna", "gpt-5.6-terra"):
+            for effort in (None, "low"):
+                with self.subTest(model=model, effort=effort):
+                    args = {"tools": [{"type": "function"}]}
+                    if effort is not None:
+                        args["reasoning_effort"] = effort
+                    result = mr.shape_chat_args(model, args)
+                    self.assertEqual(result["reasoning_effort"], "none")
+                    self.assertEqual(result["tools"], [{"type": "function"}])
+
+    def test_no_tools_keeps_reasoning_for_responses_only_model(self):
+        args = {"reasoning_effort": "low"}
+        self.assertEqual(mr.shape_chat_args("gpt-5.6-luna", args)["reasoning_effort"], "low")
+
+    def test_other_models_keep_tool_reasoning(self):
+        args = {"tools": [{"type": "function"}], "reasoning_effort": "low"}
+        self.assertEqual(mr.shape_chat_args("gpt-4.1", args)["reasoning_effort"], "low")
+
     def test_deepseek_forces_non_thinking_and_drops_reasoning_effort(self):
         out = mr.shape_chat_args("deepseek-chat", {"reasoning_effort": "high", "extra_body": {"foo": "bar"}})
         self.assertNotIn("reasoning_effort", out)
