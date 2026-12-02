@@ -170,6 +170,9 @@ def shape_chat_args(model: str, args: dict) -> dict:
     if not supports_logprobs(model):
         args.pop("logprobs", None)
         args.pop("top_logprobs", None)
+    if model_spec(model).requires_responses_api_with_reasoning_tools and args.get("tools"):
+        # These models reject tools on Chat Completions unless reasoning is explicitly disabled.
+        args["reasoning_effort"] = "none"
     if not is_deepseek_model(model):
         return args
     args.pop("reasoning_effort", None)
