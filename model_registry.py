@@ -166,10 +166,20 @@ def shape_chat_args(model: str, args: dict) -> dict:
     a defensive belt-and-suspenders check: perform_chat only sets them when supports_logprobs()
     already agreed, but this guarantees a stray flag can never 400 a real turn regardless of how
     it got into `args`.
+
+    And drops `reasoning_effort` for a model whose ModelSpec sets
+    requires_responses_api_with_reasoning_tools when `tools` is also present in `args` — the
+    confirmed-live 400 ModelSpec's own docstring documents ("Function tools with reasoning_effort
+    are not supported ... To use function tools, use /v1/responses or set reasoning_effort to
+    'none'."). The real fix is routing this call to /v1/responses (CW-6/CW-7, model_router.py,
+    not built yet); until then, Chat Completions is the only path this call has, so this takes
+    OpenAI's own suggested fallback rather than 400ing every tool-using turn on that model.
     """
     if not supports_logprobs(model):
         args.pop("logprobs", None)
         args.pop("top_logprobs", None)
+    if model_spec(model).requires_responses_api_with_reasoning_tools and args.get("tools"):
+        args.pop("reasoning_effort", None)
     if not is_deepseek_model(model):
         return args
     args.pop("reasoning_effort", None)

@@ -86,6 +86,27 @@ class ShapeChatArgsTests(unittest.TestCase):
         self.assertEqual(out["temperature"], 0.2)
         self.assertEqual(out["reasoning_effort"], "low")
 
+    def test_drops_reasoning_effort_for_a_responses_only_model_called_with_tools(self):
+        # The exact live 400 this backfills a guard for: "Function tools with reasoning_effort
+        # are not supported for gpt-5.6-luna in /v1/chat/completions. To use function tools,
+        # use /v1/responses or set reasoning_effort to 'none'." Until the Responses-API routing
+        # (CW-6/CW-7, model_router.py) exists, Chat Completions is the only path this call has,
+        # so the safe fallback is OpenAI's own suggested one: drop reasoning_effort rather than
+        # 400 every tool-using turn on this model.
+        out = mr.shape_chat_args("gpt-5.6-luna", {"reasoning_effort": "medium", "tools": [{"type": "function"}], "tool_choice": "auto"})
+        self.assertNotIn("reasoning_effort", out)
+        self.assertIn("tools", out)
+
+    def test_leaves_reasoning_effort_for_a_responses_only_model_called_without_tools(self):
+        # Reasoning_effort alone is fine on Chat Completions for this model -- only the
+        # combination with tools 400s (ModelSpec's own docstring).
+        out = mr.shape_chat_args("gpt-5.6-luna", {"reasoning_effort": "medium"})
+        self.assertEqual(out["reasoning_effort"], "medium")
+
+    def test_leaves_tools_for_a_responses_only_model_called_without_reasoning_effort(self):
+        out = mr.shape_chat_args("gpt-5.6-luna", {"tools": [{"type": "function"}]})
+        self.assertIn("tools", out)
+
 
 class ModelSpecTests(unittest.TestCase):
     def test_unknown_model_gets_the_default_no_known_quirks(self):
