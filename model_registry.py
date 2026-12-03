@@ -169,10 +169,20 @@ def shape_chat_args(model: str, args: dict) -> dict:
     a defensive belt-and-suspenders check: perform_chat only sets them when supports_logprobs()
     already agreed, but this guarantees a stray flag can never 400 a real turn regardless of how
     it got into `args`.
+
+    Confirmed live: a requires_responses_api_with_reasoning_tools model (gpt-5.6-luna/terra)
+    400s on Chat Completions with tools attached and `reasoning_effort` simply *absent* from
+    the request, not just when it's a real value -- omitting the key is not the same as "none"
+    to this model; it must be sent as the literal string "none". Every caller upstream (auto
+    persona's model-policy fallback among them) only sets `reasoning_effort` when it has a real
+    value, so this is the one place that can guarantee the key is always explicit before the
+    call goes out.
     """
     if not supports_logprobs(model):
         args.pop("logprobs", None)
         args.pop("top_logprobs", None)
+    if model_spec(model).requires_responses_api_with_reasoning_tools and args.get("tools") and "reasoning_effort" not in args:
+        args["reasoning_effort"] = "none"
     if not is_deepseek_model(model):
         return args
     args.pop("reasoning_effort", None)
