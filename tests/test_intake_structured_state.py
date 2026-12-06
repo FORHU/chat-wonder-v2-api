@@ -76,6 +76,36 @@ class GenerateIntakeSuggestionsTests(unittest.TestCase):
         state.openai_client = NS(chat=NS(completions=NS(create=fail_if_called)))
         self.assertEqual(srv._generate_intake_suggestions(state), ["England and Wales", "Scotland", "Northern Ireland"])
 
+    def test_the_korean_place_question_always_gets_the_17_provinces_verbatim(self):
+        """The Korean persona asks where in fixed words (intake_prompt_kr.txt), in Korean or
+        English; the apps turn exactly this list into a picker that saves the case's place, so it
+        is short-circuited like the UK question, never left to the model."""
+        for question in (
+            "알겠어요. 어느 시/도에서 있었던 일인가요?",
+            "Thanks. Which city or province in Korea did this happen in?",
+        ):
+            state = srv.ChatState()
+            state.prompt = ["사장님이 월급을 안 줘요"]
+            state.generated = [question]
+
+            def fail_if_called(**kw):
+                raise AssertionError("should have short-circuited before calling OpenAI")
+
+            state.openai_client = NS(chat=NS(completions=NS(create=fail_if_called)))
+            suggestions = srv._generate_intake_suggestions(state)
+            self.assertEqual(len(suggestions), 17)
+            self.assertEqual(suggestions[0], "서울특별시")
+            self.assertIn("경기도", suggestions)
+            self.assertIn("제주특별자치도", suggestions)
+
+    def test_the_korean_prompt_asks_the_place_question_in_the_recognised_words(self):
+        """The marker and the prompt must stay in step: a reworded question loses the picker."""
+        with open("resources/prompts/intake_prompt_kr.txt", encoding="utf-8") as f:
+            prompt = f.read()
+        for marker in srv._KR_PLACE_QUESTION_MARKERS:
+            # The prompt wraps its lines, so a marker may span a line break.
+            self.assertIn(marker, " ".join(prompt.split()))
+
     def test_the_suggestions_prompt_refuses_a_compound_question(self):
         """2026-11-24: live QA caught CW asking "roughly when this happened, and where in the
         UK you are?" -- not the dedicated jurisdiction question (so the marker short-circuit
