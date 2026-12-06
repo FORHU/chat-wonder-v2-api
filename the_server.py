@@ -1423,6 +1423,31 @@ def _intake_suggestions_prompt(conversation: str) -> str:
 _JURISDICTION_QUESTION_MARKERS = ("England and Wales, Scotland, or Northern Ireland", "England and Wales, Scotland or Northern Ireland")
 _JURISDICTION_SUGGESTIONS = ["England and Wales", "Scotland", "Northern Ireland"]
 
+# The Korean persona's own fixed place question (intake_prompt_kr.txt's WHERE THE CASE IS mandates
+# this wording, in Korean or English). Answered with Korea's 17 provinces and metropolitan cities
+# (시/도) by their official names, verbatim, for the same reason as the UK list above: the apps
+# offer them as a picker that saves the case's place, so they must match exactly.
+_KR_PLACE_QUESTION_MARKERS = ("어느 시/도에서 있었던 일인가요", "Which city or province in Korea did this happen in")
+_KR_PROVINCE_SUGGESTIONS = [
+    "서울특별시",
+    "부산광역시",
+    "대구광역시",
+    "인천광역시",
+    "광주광역시",
+    "대전광역시",
+    "울산광역시",
+    "세종특별자치시",
+    "경기도",
+    "강원특별자치도",
+    "충청북도",
+    "충청남도",
+    "전북특별자치도",
+    "전라남도",
+    "경상북도",
+    "경상남도",
+    "제주특별자치도",
+]
+
 
 def _generate_intake_suggestions(state) -> list:
     """#158: 2-4 tappable reply candidates for the question the assistant's own last turn just
@@ -1437,6 +1462,8 @@ def _generate_intake_suggestions(state) -> list:
     last_turn = state.generated[-1]
     if any(marker in last_turn for marker in _JURISDICTION_QUESTION_MARKERS):
         return list(_JURISDICTION_SUGGESTIONS)
+    if any(marker in last_turn for marker in _KR_PLACE_QUESTION_MARKERS):
+        return list(_KR_PROVINCE_SUGGESTIONS)
     try:
         conversation = _intake_conversation_text(state)
         messages = [
