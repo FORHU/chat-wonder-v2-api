@@ -1343,7 +1343,7 @@ def _uk_region_from_text(text: str) -> str | None:
     return named.pop() if len(named) == 1 else None
 
 
-def _verified_uk_jurisdiction(session_id: str, claimed: str | None) -> str | None:
+def _verified_uk_jurisdiction(session_id: str, claimed: str | None, correction: str | None = None) -> str | None:
     """#986: create_case's uk_jurisdiction, verified against the client's OWN messages
     (state.prompt only -- never state.generated, so the model can't corroborate its own guess)
     rather than trusted from the model's tool-call argument. Caught live: the model repeatedly
@@ -1357,8 +1357,13 @@ def _verified_uk_jurisdiction(session_id: str, claimed: str | None) -> str | Non
     if not claimed:
         return None
     state = _context.sessions.get(session_id)
-    client_text = "\n".join(p for p in (getattr(state, "prompt", None) or []) if p)
-    confirmed = _uk_region_from_text(client_text)
+    turns = [p.strip() for p in (getattr(state, "prompt", None) or []) if p and p.strip()]
+    # A correction of the incident location must come from the latest client turn in full.
+    # A quote from the assistant, an older turn or one location picked out of two cannot override it.
+    if isinstance(correction, str) and turns and correction.strip() == turns[-1]:
+        confirmed = _uk_region_from_text(turns[-1])
+    else:
+        confirmed = _uk_region_from_text("\n".join(turns))
     if confirmed == claimed:
         logging.info(
             "create_case: uk_jurisdiction=%r confirmed by client's own messages session=%s",
@@ -2402,8 +2407,9 @@ def execute_function_call(function_call: dict, session_id: str = None):
             func_args["user_id"] = getattr(_cc_state, "user_id", None)
             # #986: never trust the model's own uk_jurisdiction claim -- verify it against the
             # client's actual messages first (see _verified_uk_jurisdiction's docstring).
+            location_correction = func_args.pop("location_correction", None)
             if "uk_jurisdiction" in func_args:
-                func_args["uk_jurisdiction"] = _verified_uk_jurisdiction(session_id, func_args.get("uk_jurisdiction"))
+                func_args["uk_jurisdiction"] = _verified_uk_jurisdiction(session_id, func_args.get("uk_jurisdiction"), location_correction)
                 if func_args["uk_jurisdiction"] is None:
                     func_args.pop("uk_jurisdiction")
         if func_name == "get_case_document" and session_id:
