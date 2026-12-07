@@ -18,7 +18,7 @@ import zipfile
 import tempfile
 import shutil
 from threading import Lock, Thread
-from typing import Optional, List
+from typing import Literal, Optional, List
 
 import dotenv
 import pandas as pd
@@ -37,7 +37,7 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, W
 from starlette.websockets import WebSocketState
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from duckduckgo_search import DDGS
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
@@ -494,6 +494,9 @@ async def scoped_trace_stream(session_id: str, x_api_key: Optional[str] = Header
 # Pydantic Models
 # ---------------------------------------------------------------------------
 
+AudioOverviewLanguage = Literal["Korean", "English"]
+
+
 class ChatRequest(BaseModel):
     user_input: str = ""
     case_id: Optional[str] = None
@@ -505,6 +508,8 @@ class ChatRequest(BaseModel):
     # `{language}`-locale language", with zero-tolerance language-mixing rules in the legal
     # prompts), a bad guess produces a confidently wrong-language answer rather than a small slip.
     reply_language: Optional[str] = None
+    # The case locale resolved by the caller for the separate WebSocket audio script.
+    audio_overview_language: Optional[AudioOverviewLanguage] = None
     user_history_select: Optional[str] = None
     session_id: Optional[str] = None
     document_context: Optional[str] = None
@@ -1110,7 +1115,9 @@ def _extract_json_object(raw: str) -> dict | list:
     return json.loads(candidate)
 
 
-def _generate_audio_overview_script(legal_response: str, state) -> dict | None:
+def _generate_audio_overview_script(
+    legal_response: str, state, *, language: Optional[AudioOverviewLanguage] = None
+) -> dict | None:
     """Extra lightweight LLM call, gated by _wants_audio_overview — produces a two-host
     back-and-forth discussion of the completed legal analysis, for ilovelawyer-app's Studio
     Panel Audio Overview tile (rendered to actual speech via AWS Polly on the ilovelawyer-api
@@ -1135,12 +1142,18 @@ def _generate_audio_overview_script(legal_response: str, state) -> dict | None:
             "implications before the hosts sign off.\n\n"
             f"Legal analysis (first 6000 chars):\n{legal_response[:6000]}"
         )
+        system_prompt = "Return only valid JSON. No markdown, no explanation."
+        if language is not None:
+            system_prompt += (
+                f" Write the hosts' dialogue in {language}. When quoting from the legal analysis, "
+                "copy the quoted wording verbatim in its original language."
+            )
         t0 = time.time()
         completion = tier_routing.text_completion(
             state.openai_client,
             model=_context.model,
             messages=[
-                {"role": "system", "content": "Return only valid JSON. No markdown, no explanation."},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.4,
@@ -4995,7 +5008,14 @@ async def chat_stream(websocket: WebSocket):
                 continue
 
             # Regular chat message
-            request = ChatRequest(**{k: v for k, v in data.items() if k in ChatRequest.model_fields})
+            try:
+                request = ChatRequest(**{k: v for k, v in data.items() if k in ChatRequest.model_fields})
+            except ValidationError as exc:
+                if not any(error["loc"] == ("audio_overview_language",) for error in exc.errors(include_input=False)):
+                    raise
+                await websocket.send_text("[Error] audio_overview_language must be Korean or English.")
+                await websocket.send_text(_context.__END__)
+                continue
             session_id = request.session_id
 
             if not session_id or session_id not in _context.sessions:
@@ -5438,7 +5458,10 @@ async def chat_stream(websocket: WebSocket):
                         if _wants_audio_overview(user_input):
                             t_ao = time.time()
                             audio_overview = await asyncio.to_thread(
-                                _generate_audio_overview_script, full_response.strip(), state
+                                _generate_audio_overview_script,
+                                full_response.strip(),
+                                state,
+                                language=request.audio_overview_language,
                             )
                             logging.info("_generate_audio_overview_script %.2fs", time.time() - t_ao)
                             if audio_overview:
