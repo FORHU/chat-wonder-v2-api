@@ -508,7 +508,7 @@ class ChatRequest(BaseModel):
     # `{language}`-locale language", with zero-tolerance language-mixing rules in the legal
     # prompts), a bad guess produces a confidently wrong-language answer rather than a small slip.
     reply_language: Optional[str] = None
-    # The case locale resolved by the caller for the separate WebSocket audio script.
+    # The case locale resolved by the Korean Legal Terminal API for the separate audio script.
     audio_overview_language: Optional[AudioOverviewLanguage] = None
     user_history_select: Optional[str] = None
     session_id: Optional[str] = None
@@ -5008,6 +5008,15 @@ async def chat_stream(websocket: WebSocket):
                 continue
 
             # Regular chat message
+            # Terminal is the API caller that opts into this field. Only honor it on
+            # case-linked turns from the signed KR lawyer route.
+            if "audio_overview_language" in data and (
+                routing_overrides.current_routing_tenant() != "KR"
+                or routing_overrides.current_routing_audience() != "lawyers"
+                or not data.get("case_id")
+                or data.get("jurisdiction") != "KR"
+            ):
+                data.pop("audio_overview_language", None)
             try:
                 request = ChatRequest(**{k: v for k, v in data.items() if k in ChatRequest.model_fields})
             except ValidationError as exc:
@@ -5461,7 +5470,7 @@ async def chat_stream(websocket: WebSocket):
                                 _generate_audio_overview_script,
                                 full_response.strip(),
                                 state,
-                                language=request.audio_overview_language,
+                                language=request.audio_overview_language if persona == "legal_kr" else None,
                             )
                             logging.info("_generate_audio_overview_script %.2fs", time.time() - t_ao)
                             if audio_overview:
