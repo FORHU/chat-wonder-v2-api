@@ -260,7 +260,7 @@ class IntakeWiringTests(unittest.TestCase):
         _persona, _cleaned, _tools, addendum = srv.process_persona("[intake] hello")
         flat = addendum.replace("\n", " ")
         self.assertIn("it never means outside the UK", flat)
-        self.assertIn("once, as the one question of an early reply", flat)
+        self.assertIn("Ask once when relevant.", flat)
         self.assertIn("only if they've plainly said it's outside the UK", flat)
         self.assertIn("A nationality or an adjective", flat)
 
