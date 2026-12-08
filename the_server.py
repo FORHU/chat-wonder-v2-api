@@ -1149,28 +1149,42 @@ def _generate_audio_overview_script(
                 "copy the quoted wording verbatim in its original language."
             )
         t0 = time.time()
-        completion = tier_routing.text_completion(
-            state.openai_client,
-            model=_context.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.4,
-            # 35-45 turns of 2-4 full sentences each, plus JSON overhead, can run close to (or
-            # past) a tighter cap once the model leans toward the "genuinely thorough" end of
-            # the prompt — a truncated completion is invalid JSON, which json.loads rejects
-            # outright. Headroom here, not the ~6000 estimate, is what keeps this from silently
-            # failing on longer scripts.
-            max_tokens=8000,
-        )
-        raw = completion.choices[0].message.content or ""
-        logging.info("_generate_audio_overview_script %.2fs", time.time() - t0)
-        parsed = _extract_json_object(raw)
-        turns = parsed.get("turns") if isinstance(parsed, dict) else None
-        if not isinstance(turns, list) or not turns:
-            return None
-        return {"turns": turns}
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ]
+        # The model occasionally returns truncated/malformed JSON (observed: a dropped ','
+        # delimiter mid-array) — one retry on a parse failure costs one extra call but turns an
+        # outright failure into a success far more often than it doesn't, since the failure is
+        # in the model's sampling, not in the prompt or the input data.
+        last_parse_error: Exception | None = None
+        for attempt in range(2):
+            completion = tier_routing.text_completion(
+                state.openai_client,
+                model=_context.model,
+                messages=messages,
+                temperature=0.4,
+                # 35-45 turns of 2-4 full sentences each, plus JSON overhead, can run close to
+                # (or past) a tighter cap once the model leans toward the "genuinely thorough"
+                # end of the prompt — a truncated completion is invalid JSON, which json.loads
+                # rejects outright. Headroom here, not the ~6000 estimate, is what keeps this
+                # from silently failing on longer scripts.
+                max_tokens=8000,
+            )
+            raw = completion.choices[0].message.content or ""
+            try:
+                parsed = _extract_json_object(raw)
+            except (json.JSONDecodeError, ValueError) as e:
+                last_parse_error = e
+                logging.warning("_generate_audio_overview_script: malformed JSON on attempt %d: %s", attempt + 1, e)
+                continue
+            logging.info("_generate_audio_overview_script %.2fs (attempt %d)", time.time() - t0, attempt + 1)
+            turns = parsed.get("turns") if isinstance(parsed, dict) else None
+            if not isinstance(turns, list) or not turns:
+                return None
+            return {"turns": turns}
+        logging.warning("_generate_audio_overview_script failed: %s", last_parse_error)
+        return None
     except Exception as e:
         logging.warning("_generate_audio_overview_script failed: %s", e)
         return None
@@ -5433,6 +5447,27 @@ async def chat_stream(websocket: WebSocket):
                                     _generate_mind_map, full_response.strip(), state, request.case_mind_map_context
                                 )
                             )
+                        # Run first, not last: ilovelawyer-api waits a single fixed budget after
+                        # __END__ for every extra below, and this is consistently the slowest of
+                        # them (observed 53-63s alone against a 60s budget — see audio-overview
+                        # service's STRUCTURED_DATA_WAIT_MS comment). Queued behind
+                        # structured_data/reasoning/decision_records, as it used to be, it lost
+                        # that race on most legal_kr turns; an audio-overview request's own turn
+                        # (AUDIO_OVERVIEW_PROMPT) has no real structured_data/reasoning/decisions
+                        # to produce anyway, so nothing downstream depends on this running last.
+                        # Gated separately from _generate_structured_data below — see
+                        # _wants_audio_overview's docstring for why this can't just be folded in.
+                        if _wants_audio_overview(user_input):
+                            t_ao = time.time()
+                            audio_overview = await asyncio.to_thread(
+                                _generate_audio_overview_script,
+                                full_response.strip(),
+                                state,
+                                language=request.audio_overview_language if persona == "legal_kr" else None,
+                            )
+                            logging.info("_generate_audio_overview_script %.2fs", time.time() - t_ao)
+                            if audio_overview:
+                                await websocket.send_text(f"[AUDIO_OVERVIEW_DATA]{json.dumps(audio_overview)}")
                         t_sd = time.time()
                         structured = await asyncio.to_thread(_generate_structured_data, full_response.strip(), state)
                         logging.info("_generate_structured_data %.2fs", time.time() - t_sd)
@@ -5462,19 +5497,6 @@ async def chat_stream(websocket: WebSocket):
                         logging.info("_generate_decision_records %.2fs", time.time() - t_dr)
                         if decisions:
                             await websocket.send_text(json.dumps({"type": "decisions", "session_id": session_id, "data": decisions}))
-                        # Gated separately from _generate_structured_data above — see
-                        # _wants_audio_overview's docstring for why this can't just be folded in.
-                        if _wants_audio_overview(user_input):
-                            t_ao = time.time()
-                            audio_overview = await asyncio.to_thread(
-                                _generate_audio_overview_script,
-                                full_response.strip(),
-                                state,
-                                language=request.audio_overview_language if persona == "legal_kr" else None,
-                            )
-                            logging.info("_generate_audio_overview_script %.2fs", time.time() - t_ao)
-                            if audio_overview:
-                                await websocket.send_text(f"[AUDIO_OVERVIEW_DATA]{json.dumps(audio_overview)}")
                         if mind_map_task is not None:
                             mind_map = await mind_map_task
                             mind_map_task = None
