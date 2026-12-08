@@ -13,3 +13,4 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_intake_kr_persona.py'
       - run: python -m unittest discover -s tests -p 'test_ai_model_policy.py'
       - run: python -m unittest discover -s tests -p 'test_audio_overview_language.py'
+      - run: python -m unittest discover -s tests -p 'test_audio_overview_script_retry.py'
