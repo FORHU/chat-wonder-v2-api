@@ -117,6 +117,8 @@ class ModelSpec:
     - supports_reasoning_effort: whether the model accepts `reasoning_effort` at all. DeepSeek
       models never do (shape_chat_args above already strips it unconditionally); most GPT-5.x+
       models do.
+    - uses_max_completion_tokens and supports_temperature_on_chat: Chat Completions
+      capabilities for models that reject the legacy cap or custom sampling temperature.
     """
 
     def __init__(
@@ -125,10 +127,14 @@ class ModelSpec:
         requires_responses_api_with_reasoning_tools: bool = False,
         supports_temperature_on_responses: bool = True,
         supports_reasoning_effort: bool = True,
+        uses_max_completion_tokens: bool = False,
+        supports_temperature_on_chat: bool = True,
     ):
         self.requires_responses_api_with_reasoning_tools = requires_responses_api_with_reasoning_tools
         self.supports_temperature_on_responses = supports_temperature_on_responses
         self.supports_reasoning_effort = supports_reasoning_effort
+        self.uses_max_completion_tokens = uses_max_completion_tokens
+        self.supports_temperature_on_chat = supports_temperature_on_chat
 
 
 _DEFAULT_MODEL_SPEC = ModelSpec()
@@ -136,7 +142,11 @@ _DEFAULT_MODEL_SPEC = ModelSpec()
 # Only a model with a confirmed-live quirk gets its own entry; everything else is
 # _DEFAULT_MODEL_SPEC (no known constraints beyond the vendor-level ones above).
 _MODEL_SPECS = {
-    "gpt-5.6-luna": ModelSpec(requires_responses_api_with_reasoning_tools=True),
+    "gpt-5.6-luna": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+    ),
     "gpt-5.6-terra": ModelSpec(requires_responses_api_with_reasoning_tools=True, supports_temperature_on_responses=False),
     "deepseek-chat": ModelSpec(supports_reasoning_effort=False),
     "deepseek-reasoner": ModelSpec(supports_reasoning_effort=False),
@@ -181,8 +191,14 @@ def shape_chat_args(model: str, args: dict) -> dict:
     if not supports_logprobs(model):
         args.pop("logprobs", None)
         args.pop("top_logprobs", None)
-    if model_spec(model).requires_responses_api_with_reasoning_tools and args.get("tools") and "reasoning_effort" not in args:
+    spec = model_spec(model)
+    if spec.requires_responses_api_with_reasoning_tools and args.get("tools") and "reasoning_effort" not in args:
         args["reasoning_effort"] = "none"
+    if spec.uses_max_completion_tokens and "max_tokens" in args:
+        limit = args.pop("max_tokens")
+        args["max_completion_tokens"] = min(limit, args.get("max_completion_tokens", limit))
+    if not spec.supports_temperature_on_chat:
+        args.pop("temperature", None)
     if not is_deepseek_model(model):
         return args
     args.pop("reasoning_effort", None)
