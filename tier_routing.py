@@ -93,15 +93,18 @@ def check_tool(name):
 def text_completion(client, **args):
     """Text-only legal artifacts and summaries share the parent turn's model and budget."""
     tier = _tier.get()
+    model = args.get("model")
+    tenant = routing_overrides.current_routing_tenant()
     if tier:
         model = selected(_PERSONAS[tier.tenant])
         client = model_registry.get_client(model, client, persona=_PERSONAS[tier.tenant])
         args["model"] = model
-        args = model_registry.shape_chat_args(model, args)
-    elif routing_overrides.current_routing_tenant():
-        model = model_registry.resolve_model(None, args.get("model"))
+    elif tenant:
+        model = model_registry.resolve_model(None, model)
         client = model_registry.get_client(model, client)
         args["model"] = model
+    spec = model_registry.model_spec(model)
+    if tier or tenant or spec.uses_max_completion_tokens or not spec.supports_temperature_on_chat:
         args = model_registry.shape_chat_args(model, args)
     return client.chat.completions.create(**args)
 
