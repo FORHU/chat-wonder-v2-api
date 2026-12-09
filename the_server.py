@@ -762,6 +762,10 @@ def process_persona(user_input: str, jurisdiction: str = None):
             "discover_tools_kr",
             "execute_tool_kr",
             "get_case_document",
+            "get_legal_recommendation_kr",
+            "analyze_document_kr",
+            "generate_legal_document_kr",
+            "draft_pleading_kr",
         ]
         filtered_tools = [t for t in _context.all_fun_manifest if t["function"]["name"] in legal_kr_whitelist]
         try:
@@ -2392,7 +2396,14 @@ def _build_case_document_injection(state) -> str:
 
 
 # Tools whose drafted `content` is rendered to a downloadable file by ilovelawyer-api.
-_DOCUMENT_TOOLS = ("generate_legal_document", "draft_pleading", "generate_legal_document_uk", "draft_pleading_uk")
+_DOCUMENT_TOOLS = (
+    "generate_legal_document",
+    "draft_pleading",
+    "generate_legal_document_uk",
+    "draft_pleading_uk",
+    "generate_legal_document_kr",
+    "draft_pleading_kr",
+)
 
 
 def _derive_uk_pleading_authorities(session_id: str) -> list:
@@ -3120,7 +3131,12 @@ def _summarize_tool_result(tool_name: str, result) -> str:
             mats = len(result.get("relevant_materials", [])) if isinstance(result, dict) else 0
             mat_str = f" {mats} material(s) referenced." if mats else ""
             return f'A legal recommendation was produced for: "{issue}".{mat_str}'
-        if tool_name in ("generate_legal_document_uk", "draft_pleading_uk"):
+        if tool_name == "get_legal_recommendation_kr":
+            issue = (result.get("issue") or "")[:80] if isinstance(result, dict) else ""
+            n_stat = len(result.get("statutes", [])) if isinstance(result, dict) else 0
+            n_dec = len(result.get("decisions", [])) if isinstance(result, dict) else 0
+            return f'Found {n_stat} statute and {n_dec} decision source(s) to read for: "{issue}".'
+        if tool_name in ("generate_legal_document_uk", "draft_pleading_uk", "generate_legal_document_kr", "draft_pleading_kr"):
             doc_name = (result.get("document_name") or result.get("document_type") or result.get("pleading_type") or "document") if isinstance(result, dict) else "document"
             return f"A {doc_name} was drafted successfully."
         if tool_name == "generate_legal_document":
@@ -3135,6 +3151,11 @@ def _summarize_tool_result(tool_name: str, result) -> str:
             trunc = " (truncated)" if isinstance(result, dict) and result.get("truncated") else ""
             return f'Analysis complete for "{fname}" ({chars:,} chars{trunc}).'
         if tool_name == "analyze_document_uk":
+            fname = (result.get("filename") or "document") if isinstance(result, dict) else "document"
+            chars = result.get("char_count", 0) if isinstance(result, dict) else 0
+            trunc = " (truncated)" if isinstance(result, dict) and result.get("truncated") else ""
+            return f'Read "{fname}" ({chars:,} chars{trunc}) for analysis.'
+        if tool_name == "analyze_document_kr":
             fname = (result.get("filename") or "document") if isinstance(result, dict) else "document"
             chars = result.get("char_count", 0) if isinstance(result, dict) else 0
             trunc = " (truncated)" if isinstance(result, dict) and result.get("truncated") else ""
@@ -3212,7 +3233,10 @@ def _describe_tool_args(tool_name: str, arguments: str) -> str:
         if tool_name == "get_legal_recommendation":
             issue = args.get("legal_issue", "")
             return f'It will research and provide a recommendation on: "{issue[:100]}".' if issue else ""
-        if tool_name in ("generate_legal_document_uk", "draft_pleading_uk"):
+        if tool_name == "get_legal_recommendation_kr":
+            issue = args.get("legal_issue", "")
+            return f'It will look up Korean statutes and decisions for: "{issue[:100]}".' if issue else ""
+        if tool_name in ("generate_legal_document_uk", "draft_pleading_uk", "generate_legal_document_kr", "draft_pleading_kr"):
             doc_type = args.get("document_type") or args.get("pleading_type") or "document"
             return f"It will draft a {doc_type}."
         if tool_name == "generate_legal_document":
@@ -3226,6 +3250,10 @@ def _describe_tool_args(tool_name: str, arguments: str) -> str:
             fname = args.get("filename") or (s3_key.split("/")[-1] if s3_key else "")
             return f'It will analyze the document: "{fname}".' if fname else ""
         if tool_name == "analyze_document_uk":
+            s3_key = args.get("s3_key", "")
+            fname = args.get("filename") or (s3_key.split("/")[-1] if s3_key else "")
+            return f'It will read the document "{fname}" to analyse it.' if fname else ""
+        if tool_name == "analyze_document_kr":
             s3_key = args.get("s3_key", "")
             fname = args.get("filename") or (s3_key.split("/")[-1] if s3_key else "")
             return f'It will read the document "{fname}" to analyse it.' if fname else ""
@@ -3275,7 +3303,10 @@ def _trace_label_for_call(tool_name: str, args: dict) -> str:
         if tool_name == "get_legal_recommendation":
             issue = args.get("legal_issue", "")
             return f"Researching: {issue}" if issue else "Researching"
-        if tool_name in ("generate_legal_document_uk", "draft_pleading_uk"):
+        if tool_name == "get_legal_recommendation_kr":
+            issue = args.get("legal_issue", "")
+            return f"Looking up Korean law: {issue}" if issue else "Looking up Korean law"
+        if tool_name in ("generate_legal_document_uk", "draft_pleading_uk", "generate_legal_document_kr", "draft_pleading_kr"):
             doc_type = args.get("document_type") or args.get("pleading_type") or "document"
             return f"Drafting {doc_type}"
         if tool_name == "generate_legal_document":
@@ -3289,6 +3320,10 @@ def _trace_label_for_call(tool_name: str, args: dict) -> str:
             fname = args.get("filename") or (s3_key.split("/")[-1] if s3_key else "")
             return f"Analyzing: {fname}" if fname else "Analyzing document"
         if tool_name == "analyze_document_uk":
+            s3_key = args.get("s3_key", "")
+            fname = args.get("filename") or (s3_key.split("/")[-1] if s3_key else "")
+            return f"Reading: {fname}" if fname else "Reading document"
+        if tool_name == "analyze_document_kr":
             s3_key = args.get("s3_key", "")
             fname = args.get("filename") or (s3_key.split("/")[-1] if s3_key else "")
             return f"Reading: {fname}" if fname else "Reading document"

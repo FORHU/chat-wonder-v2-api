@@ -1736,6 +1736,75 @@ def execute_tool_kr(tool_name: str = None, params: dict = None) -> dict:
         return {"success": False, "error": str(e), "message": f"execute_tool_kr failed: {e}"}
 
 
+_KR_RECOMMENDATION_ROW_KEYS = (
+    "id", "lawId", "mst", "title", "name", "법령명", "사건명", "caseNumber", "사건번호", "court", "domain",
+    "date", "선고일자", "announceDate", "공고일자", "type", "url", "score",
+)
+
+
+def _kr_recommendation_rows(payload: dict, limit: int = 5) -> list:
+    """Identifying fields only (title/name, id, date ...) of the first few search rows. The snippet/body
+    text is left out on purpose: nothing here should be read as a statement of what the law says."""
+    rows = (payload or {}).get("results") or []
+    return [
+        {k: r[k] for k in _KR_RECOMMENDATION_ROW_KEYS if k in r and r[k] not in (None, "")}
+        for r in rows[:limit]
+        if isinstance(r, dict)
+    ]
+
+
+def get_legal_recommendation_kr(legal_issue: str, user_context: str = None) -> dict:
+    """Starting point for a general Korean legal question: the Korean statutes and decisions most relevant to
+    it, in one call.
+
+    The KR sibling of get_legal_recommendation_uk, for the same reason: the KR persona may only state law it
+    has fetched, so this returns a research pack (candidate statutes and decisions) for the model to read, with
+    no generated text about the law.
+    """
+    issue = (str(legal_issue).strip() if legal_issue is not None else "")
+    if not issue:
+        return {"success": False, "error": "legal_issue is required"}
+
+    found = {}
+    errors = {}
+    statutes_result = search_law(query=issue, display=5)
+    if isinstance(statutes_result, dict) and statutes_result.get("success"):
+        found["statutes"] = _kr_recommendation_rows(statutes_result)
+    else:
+        found["statutes"] = []
+        errors["statutes"] = (statutes_result or {}).get("error") or "search failed"
+
+    decisions_result = search_decisions(domain="precedent", query=issue, display=5)
+    if isinstance(decisions_result, dict) and decisions_result.get("success"):
+        found["decisions"] = _kr_recommendation_rows(decisions_result)
+    else:
+        found["decisions"] = []
+        errors["decisions"] = (decisions_result or {}).get("error") or "search failed"
+
+    if len(errors) == 2:
+        return {"success": False, "error": "Both the statute and the decision search failed", "search_errors": errors}
+
+    pack = {
+        "success": True,
+        "issue": issue,
+        "user_context": user_context or None,
+        "statutes": found["statutes"],
+        "decisions": found["decisions"],
+        "how_to_use": (
+            "These are search hits only, not verified statements of law. Before saying what any article or "
+            "decision provides, fetch it (get_law_text with jo, get_decision_text) and verify it with "
+            "legal_analysis (mode='verify_citations' or 'cite_check'). Decisions outside 'precedent' may be "
+            "more on point — call search_decisions again with a different domain if neither list fits. Cite "
+            "by name, 「법명」 제N조 / 대법원 ...선고 form, never as a link. If neither list has an on-point hit, "
+            "say you could not find one."
+        ),
+        "disclaimer": "This is general legal information, not legal advice. For your specific situation, please consult a qualified Korean attorney (변호사).",
+    }
+    if errors:
+        pack["search_errors"] = errors
+    return pack
+
+
 # ---------------------------------------------------------------------------
 # UK (England & Wales) document drafting — the UK sibling of generate_legal_document,
 # which is Philippine-only. Layouts follow the Practice Direction on Pre-Action Conduct (para 6),
@@ -2167,6 +2236,365 @@ Write the full document now — not an outline, not a summary of what it should 
         return {"success": False, "error": str(e)}
 
 
+# ---------------------------------------------------------------------------
+# KR (South Korea) document drafting — the KR sibling of generate_legal_document_uk/draft_pleading_uk.
+# Scoped to ordinary 민사 (civil) first-instance matters at 지방법원/지원 level only — the prompts refuse
+# plainly, rather than improvising, for 가사 (family, 가정법원), 행정 (administrative, 행정법원), or
+# 특허/IP (특허법원) matters, mirroring UK's refusal for Scotland/Northern Ireland.
+# ---------------------------------------------------------------------------
+
+KR_DRAFTER_SYSTEM_PROMPT = (
+    "You are a drafter of legal documents under the law of South Korea. Write in the language the facts were "
+    "given in (Korean or English), in formal legal register. Produce the complete, final document text — "
+    "never a description, outline or explanation of what the document should contain. Use ONLY the facts "
+    "supplied; never invent names, dates, amounts, addresses, case numbers or exhibit contents — where a "
+    "detail is missing, leave a blank written [___]. Cite only the statutory articles and rules named in the "
+    "instructions; never cite case law and never invent a citation or article number. Output only the "
+    "document itself — no commentary before or after it, and no markdown code fences."
+)
+
+# Fixed-form documents (letters, declarations, agreements — generate_legal_document_kr) are formatted with a
+# light markdown skin that the docx/PDF exporter understands (see generated-document-renderer.ts): a
+# single-line heading for the title and **bold** for labels and signature names. Court filings
+# (draft_pleading_kr) keep the plain 소장/답변서 caption instead, so this note is not added there.
+KR_FIXED_FORM_SYSTEM_PROMPT = KR_DRAFTER_SYSTEM_PROMPT + (
+    " Format the document in Markdown: give it one single-line heading (any level from # to ######, alone "
+    "on its own line with a blank line before and after) for its title, and use **bold** for field labels "
+    "and for names in signature blocks. Do not use bullet or numbered markdown lists, blockquotes, inline "
+    "code or code fences — write numbered paragraphs as plain text, e.g. '1. ...', not as a markdown list."
+)
+
+KR_DISCLAIMER = (
+    "This is an AI-drafted document under South Korean law, prepared from public rules and forms. It has not "
+    "been reviewed by a Korean attorney (변호사). Check it against the current rules and get it reviewed "
+    "before you sign, send or file it."
+)
+
+KR_DEFAULT_NEXT_STEPS = [
+    "Check every detail for accuracy",
+    "Fill in any blanks marked [___]",
+    "Get the document reviewed by a Korean attorney (변호사) before relying on it",
+]
+
+KR_DOCUMENT_TEMPLATES = {
+    "power_of_attorney": {
+        "name": "위임장 (Power of Attorney)",
+        "required_fields": ["principal_name", "agent_name", "authority_scope"],
+        "optional_fields": ["principal_address", "agent_address", "principal_id_number", "effective_date", "limits_on_authority"],
+        "next_steps": [
+            "Check whether the receiving institution requires this to be notarized (공증) — a simple delegation usually does not need it, but a high-value or court-related one often does",
+            "Both parties should keep a copy, and the principal should keep proof of identity used",
+        ],
+        "prompt": """Draft a 위임장 (power of attorney) under Korean civil law (민법 제114조 이하, 대리).
+
+Facts supplied:
+- Principal (위임인): {principal_name}, {principal_address}
+- Principal's ID number, if given: {principal_id_number}
+- Agent (수임인): {agent_name}, {agent_address}
+- Scope of authority granted: {authority_scope}
+- Limits on the authority: {limits_on_authority}
+- Effective date: {effective_date}
+
+Layout:
+1. Title: a single-line heading "### 위임장 (Power of Attorney)", alone on its own line.
+2. Identify the principal and agent by name, address and (if given) ID number.
+3. State clearly, in numbered items, exactly what the agent is authorized to do — use the scope given, never broaden it.
+4. If limits on authority were given, state them precisely; if none were given, do NOT add any limit.
+5. Effective date, and that the principal may revoke this at any time by written notice to the agent.
+6. A signature/seal block for the principal, their printed name in **bold**, with a date line.""",
+    },
+    "demand_notice": {
+        "name": "내용증명 (Content-Certified Demand Letter)",
+        "required_fields": ["sender_name", "recipient_name", "claim_summary", "demand"],
+        "optional_fields": ["sender_address", "recipient_address", "amount", "due_date", "response_days"],
+        "next_steps": [
+            "This is sent through Korea Post's 내용증명 certified-mail service so there is a dated, provable record — it is not itself a court filing",
+            "Keep the certified-mail receipt; it is the main value of sending it this way",
+            "Never state a specific statutory interest rate from memory — confirm the current 이자제한법 cap with a current source before relying on one here",
+        ],
+        "prompt": """Draft a 내용증명 (content-certified demand letter) for use in South Korea, as evidence of a pre-action demand.
+
+Facts supplied:
+- From (발신인): {sender_name}, {sender_address}
+- To (수신인): {recipient_name}, {recipient_address}
+- Summary of the claim and its basis: {claim_summary}
+- What is being demanded: {demand}
+- Amount, if any: {amount}
+- Due date: {due_date}
+- Days allowed to respond: {response_days}
+
+The letter must:
+1. A single-line heading "### 내용증명" alone on its own line, then "**발신인:**"/"**수신인:**" blocks in bold where a value is given.
+2. State the facts and legal basis of the claim concisely.
+3. State clearly what is demanded and, if money is claimed, the amount and how it is calculated — never state a statutory interest rate or cap not given in the facts; if one is needed, write [___] and say it should be confirmed against the current 이자제한법 rate.
+4. Give a deadline to respond or comply — use the days given, or 14 days if none was given.
+5. State that if there is no satisfactory response by the deadline, the sender may pursue further legal action without further notice.
+6. Close formally with a signature block for the sender, their printed name in **bold**, and the date.""",
+    },
+    "promissory_note": {
+        "name": "지불각서 / 차용증 (Promissory Note / Loan Acknowledgment)",
+        "required_fields": ["creditor_name", "debtor_name", "principal_amount", "repayment_terms"],
+        "optional_fields": ["interest_rate", "loan_date", "security", "creditor_address", "debtor_address"],
+        "next_steps": [
+            "Never rely on an interest rate here without confirming the current 이자제한법 cap from a current source — the cap changes by presidential decree",
+            "Both parties should sign and date it and each keep a copy",
+            "Keep records of every payment made",
+        ],
+        "prompt": """Draft a 차용증 (loan acknowledgment / promissory note) under Korean civil law (민법 제598조 이하, 소비대차).
+
+Facts supplied:
+- Creditor (채권자): {creditor_name}, {creditor_address}
+- Debtor (채무자): {debtor_name}, {debtor_address}
+- Principal amount: {principal_amount}
+- Date of loan: {loan_date}
+- Interest rate, if any: {interest_rate}
+- Repayment terms: {repayment_terms}
+- Security, if any: {security}
+
+Start with a single-line heading "### 차용증 (Loan Acknowledgment)" alone on its own line. Include: the parties (names in **bold** where first introduced); the principal amount and the date it was advanced; interest (state the loan is interest-free if no rate was given — NEVER state a specific statutory cap rate from memory, write [___] if a rate is needed but none was given, and note it must be confirmed against the current 이자제한법 limit); repayment terms; what happens on late payment or default; security, if any. End with signature/seal blocks for both parties, each with a date line and the signatory's printed name in **bold**.""",
+    },
+    "lease_contract": {
+        "name": "임대차계약서 (Lease Agreement)",
+        "required_fields": ["landlord_name", "tenant_name", "property_address", "lease_term", "rent_amount", "property_type"],
+        "optional_fields": ["deposit_amount", "payment_date", "renewal_terms", "special_conditions"],
+        "next_steps": [
+            "Confirm whether 주택임대차보호법 (residential) or 상가건물임대차보호법 (commercial) governs this lease, based on property_type, and that the figures meet that Act's registration/notice requirements before relying on this",
+            "Both parties should sign and date it, and register it (전입신고/확정일자 for a residential tenant) as that Act requires for the tenant's protection to take effect",
+            "Keep a copy of the registered contract and any deposit receipt",
+        ],
+        "prompt": """Draft an 임대차계약서 (lease agreement) under South Korean law.
+
+Facts supplied:
+- Landlord (임대인): {landlord_name}
+- Tenant (임차인): {tenant_name}
+- Property address: {property_address}
+- Property type (residential or commercial — determines whether 주택임대차보호법 or 상가건물임대차보호법 applies): {property_type}
+- Lease term: {lease_term}
+- Monthly rent: {rent_amount}
+- Deposit (보증금): {deposit_amount}
+- Payment date each month: {payment_date}
+- Renewal terms: {renewal_terms}
+- Special conditions: {special_conditions}
+
+Start with a single-line heading "### 임대차계약서" alone on its own line. First state plainly which Act applies — 주택임대차보호법 if property_type is residential, 상가건물임대차보호법 if commercial — and that the figures below should be checked against that Act's current protections before relying on them. Include clauses for: the parties (names in **bold** where first introduced) and the property; the lease term and rent; the deposit and when it is returned; the payment date; renewal terms (if given, otherwise refer to the applicable Act's statutory renewal-demand right); special conditions; what happens on late payment or default; that the agreement is governed by the law of the Republic of Korea. End with signature/seal blocks for both parties, each with a date line and the signatory's printed name in **bold**.""",
+    },
+    "declaration_of_facts": {
+        "name": "사실확인서 (Declaration of Facts)",
+        "required_fields": ["declarant_name", "facts_declared"],
+        "optional_fields": ["declarant_address", "declarant_id_number", "purpose", "date_of_facts"],
+        "next_steps": [
+            "Check whether the receiving institution requires this to be notarized (공증) — ordinary Korean practice does not require it unless the recipient asks for it",
+            "Sign and date it, and attach ID or other proof if the recipient asks",
+        ],
+        "prompt": """Draft a 사실확인서 (declaration of facts) for use in South Korea.
+
+Facts supplied:
+- Declarant (확인자): {declarant_name}, {declarant_address}
+- ID number, if given: {declarant_id_number}
+- Purpose of this declaration: {purpose}
+- Date the facts occurred: {date_of_facts}
+- Facts being declared: {facts_declared}
+
+Layout:
+1. Title: a single-line heading "### 사실확인서", alone on its own line.
+2. Identify the declarant by name, address and (if given) ID number.
+3. State the facts being declared in numbered paragraphs, in the first person, stating only what the declarant says is true — never add a fact not supplied.
+4. State the purpose of the declaration, if given.
+5. Closing statement that the declarant confirms the above is true, followed by a signature/seal line for the declarant in **bold** and a date line.""",
+    },
+    "employment_termination_notice": {
+        "name": "해고통지서 (Notice of Termination of Employment)",
+        "required_fields": ["company_name", "employee_name", "job_title", "termination_reason", "termination_date"],
+        "optional_fields": ["company_address", "employee_address", "notice_period", "manager_name", "letter_date"],
+        "next_steps": [
+            "Confirm the current 근로기준법 제26조 notice period (30 days or pay in lieu, subject to its exceptions) and the 제27조 written-notice-of-reason-and-date requirement before sending — this letter exists specifically because the law requires written notice",
+            "Get this reviewed by a Korean attorney (변호사) or HR professional before it is sent — defective notice carries real legal risk",
+            "Follow a fair process appropriate to the reason before sending this, particularly for conduct or performance reasons",
+        ],
+        "prompt": """Draft a 해고통지서 (notice of termination of employment) for South Korea, satisfying the written-notice requirement of 근로기준법 제27조 (해고사유 등의 서면통지).
+
+Facts supplied:
+- Company: {company_name}, {company_address}
+- Employee: {employee_name}, {employee_address}
+- Job title: {job_title}
+- Reason for termination: {termination_reason}
+- Termination date: {termination_date}
+- Notice period: {notice_period}
+- Signed by: {manager_name}
+- Date of letter: {letter_date}
+
+Format the output in Markdown, following this structure:
+1. "**{company_name}**" alone on its own line, then the company address on the following lines, no markdown.
+2. A blank line, then "**작성일 (Date):** [letter date]".
+3. A blank line, then "**수신:** [employee name]" followed by the employee's address.
+4. A blank line, then the heading "### 해고통지서 (Notice of Termination of Employment)" alone on its own line.
+5. Body paragraphs in plain prose, no bullet points, covering in this order:
+   - A formal statement that the company is terminating the employee's employment in the stated job title, as of the termination date.
+   - The reason for termination, stated clearly from the facts given — do not embellish or add detail not supplied.
+   - A statement that this notice is given under 근로기준법 제27조. Do NOT state a specific notice-period length or claim an exception under 제26조 (e.g. the under-3-months exception) unless the facts given support it — if notice_period was not given, say the statutory minimum notice under 제26조 applies in general terms rather than naming a number of days.
+   - Final pay and any accrued but unused leave due up to the termination date, subject to lawful deductions.
+   - A short closing paragraph.
+6. A blank line, then "**[manager name]**" alone on its own line, followed by the company name, no markdown.
+
+Never invent a reason, date or notice-period detail not supplied — write [___] for anything missing.""",
+    },
+}
+
+
+def generate_legal_document_kr(document_type: str, details: dict = None, format: str = "docx", **kwargs) -> dict:
+    """Generate a legal document for South Korea from a fixed template."""
+    if details is None:
+        details = {}
+    if kwargs:
+        details.update(kwargs)
+
+    doc_type_lower = document_type.lower().replace(" ", "_").replace("-", "_")
+    if doc_type_lower not in KR_DOCUMENT_TEMPLATES:
+        return {
+            "success": False,
+            "error": f"Unknown document type: '{document_type}'",
+            "available_types": list(KR_DOCUMENT_TEMPLATES.keys()),
+        }
+
+    template = KR_DOCUMENT_TEMPLATES[doc_type_lower]
+    missing = [f for f in template["required_fields"] if not details.get(f)]
+    if missing:
+        return {
+            "success": False,
+            "error": "Missing required fields",
+            "missing_fields": missing,
+            "required_fields": template["required_fields"],
+            "optional_fields": template.get("optional_fields", []),
+        }
+
+    filled = dict(details)
+    for field in template.get("optional_fields", []):
+        if not filled.get(field):
+            filled[field] = "[___]"
+
+    client = make_openai_client(api_key=os.getenv("OPENAI_API_KEY"))
+    try:
+        response = tier_routing.text_completion(
+            client,
+            model="gpt-4o",
+            messages=[
+                {"role": "system", "content": KR_FIXED_FORM_SYSTEM_PROMPT},
+                {"role": "user", "content": template["prompt"].format(**filled)},
+            ],
+            temperature=0.2,
+        )
+        return {
+            "success": True,
+            "document_type": doc_type_lower,
+            "document_name": template["name"],
+            "format": format,
+            "content": response.choices[0].message.content,
+            "fields_used": details,
+            "disclaimer": KR_DISCLAIMER,
+            "next_steps": template.get("next_steps", KR_DEFAULT_NEXT_STEPS),
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+def draft_pleading_kr(
+    pleading_type: str,
+    case_facts: str,
+    grounds: str,
+    relief_sought: str = None,
+    responding_to: str = None,
+    court: str = None,
+    case_title: str = None,
+    case_number: str = None,
+    format: str = "docx",
+    authorities: list = None,
+    **kwargs,
+) -> dict:
+    """Draft a complete civil court filing (소장/답변서/준비서면) for South Korea, in full prose.
+
+    Scoped to ordinary 민사 (civil) first-instance matters at 지방법원/지원 level only — the drafting
+    prompt itself refuses plainly, rather than substituting, for family (가사), administrative (행정) or
+    IP (특허) matters, since those go to specialized courts with different procedural conventions.
+    """
+    missing = [f for f, v in (("pleading_type", pleading_type), ("case_facts", case_facts), ("grounds", grounds)) if not v]
+    if missing:
+        return {"success": False, "error": "Missing required fields", "missing_fields": missing}
+
+    court = court or "[___]"
+    case_title = case_title or "[___]"
+    case_number = case_number or "[___]"
+    responding_to_block = f"\n- Responding to: {responding_to}" if responding_to else ""
+    relief_block = (
+        f"\n- Relief sought (청구취지): {relief_sought}" if relief_sought
+        else "\n- Relief sought: not specified — infer the standard claim from the grounds given, stated in precise operative form, not narrative."
+    )
+    authorities_block, _ = _format_authorities_block(authorities)
+    if authorities:
+        citation_scope = (
+            "Cite the statutory articles named above, plus the case law and legislation listed under "
+            "Authorities above, exactly as given there. Do not cite any case law or statute that is not "
+            "listed under Authorities — if a point needs an authority you don't have, leave it unsupported "
+            "rather than naming a case or article number from memory."
+        )
+    else:
+        citation_scope = (
+            "Cite only the procedural statute (e.g. 민사소송법) if directly on point for the structural "
+            "requirement itself. Do not cite case law or any substantive statute from memory."
+        )
+
+    prompt = f"""Draft a complete {pleading_type} for ordinary civil (민사) first-instance proceedings in South Korea, ready to file at the 지방법원/지원 level.
+
+If the facts, grounds or document type clearly concern a family (가사), administrative (행정), intellectual-property (특허) or other specialized-court matter, do NOT draft it — return a short explanation that this tool covers ordinary civil proceedings only and name the court/process that matter should go through instead (가정법원 for 가사, 행정법원 for 행정, 특허법원 for 특허/IP), and stop there without producing a document.
+
+Otherwise, use these facts:
+- Court: {court}
+- Case number (사건번호): {case_number}
+- Title of proceedings: {case_title}
+- Party this document is for (원고/피고): {responding_to_block and "see below" or "not specified — infer from pleading_type and grounds"}{responding_to_block}
+- Facts: {case_facts}
+- Grounds: {grounds}{relief_block}{authorities_block}
+
+Write the full document now — not an outline, not a summary of what it should say. Follow this layout:
+1. Caption (당사자): court name (e.g. "서울중앙지방법원 민사 OO부 귀중"), case number if this responds to an existing filing, then 원고 (plaintiff) and 피고 (defendant) blocks each with name and address, plus a 송달장소 (address for service) line for whichever party this document is for.
+2. Document title line, centered/standalone: "소 장" for an originating claim, "답 변 서" for a defendant's first response, or "준 비 서 면" for a later brief — pick whichever pleading_type calls for.
+3. 청구취지 (relief sought): a precise, numbered operative demand — not a narrative description — stating exactly what is sought from the court.
+4. 청구원인 (grounds) or 답변 (defence/reply), in consecutively numbered paragraphs, applying the facts to the grounds. For a 답변서, go through each of the opposing party's numbered allegations explicitly as admitted, denied, or not known and therefore requiring proof.
+5. 입증방법 (evidence list): a numbered list of the evidence relied on, using 갑 제1호증, 갑 제2호증... numbering if this is for the plaintiff, or 을 제1호증, 을 제2호증... if for the defendant — one entry per piece of evidence mentioned in the facts/grounds above; write [___] if no specific evidence was named.
+6. 첨부서류 (attachments): a short list of documents filed with this one (e.g. copies of the evidence listed above, a copy of this document for service) — write [___] if not given.
+7. 작성일 (date) and a signature/seal block: the date, then the name of the party (or their 대리인 if one was named) with a signature/seal line, printed name in **bold**.
+
+Do NOT add a sworn "statement of truth" clause — ordinary Korean civil filings have no equivalent requirement; state the facts in the ordinary body of the document instead.
+
+{citation_scope} Do not add alternative causes of action or heads of loss the user did not raise. Leave a blank [___] for anything not supplied — never make up a fact, date, name or amount."""
+
+    client = make_openai_client(api_key=os.getenv("OPENAI_API_KEY"))
+    try:
+        response = tier_routing.text_completion(
+            client,
+            model="gpt-4o",
+            messages=[
+                {"role": "system", "content": KR_DRAFTER_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.2,
+        )
+        return {
+            "success": True,
+            "pleading_type": pleading_type,
+            "format": format,
+            "content": response.choices[0].message.content,
+            "disclaimer": KR_DISCLAIMER,
+            "next_steps": [
+                "Check every fact, date and amount against your documents",
+                "Fill in any blanks marked [___], including the court, case number and address for service",
+                "If the court/matter turns out to be family, administrative or IP, this document is not the right form — refile through the right court",
+                "Check the court's current time limits and fees before filing",
+            ],
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 def get_legal_recommendation(legal_issue: str, user_context: str = None) -> dict:
     """Provide legal information and recommendations for a given legal issue."""
     from openai import OpenAI
@@ -2430,8 +2858,8 @@ def analyze_document(s3_key: str, filename: str = None) -> dict:
                 pass
 
 
-_UK_ANALYSIS_CHAR_LIMIT = 50000
-_UK_ANALYSIS_MAX_BYTES = 20 * 1024 * 1024
+_DOC_ANALYSIS_CHAR_LIMIT = 50000
+_DOC_ANALYSIS_MAX_BYTES = 20 * 1024 * 1024
 
 _UK_ANALYSIS_GUIDE = (
     "This is the extracted text of the user's document, not an analysis. Write the analysis yourself, for England & Wales, "
@@ -2443,9 +2871,23 @@ _UK_ANALYSIS_GUIDE = (
     "say which area of law to check. Quote the document's own words when pointing at a clause."
 )
 
+_KR_ANALYSIS_GUIDE = (
+    "This is the extracted text of the user's document, not an analysis. Write the analysis yourself, under Korean law, "
+    "under these headings: 1. 문서 개요 (document type, parties, date, purpose); 2. 주요 조항 및 의무 (key terms and obligations); "
+    "3. 적용 가능한 한국 법률 (Korean law that may apply); 4. 이례적이거나 모호하거나 위험한 조항 (unusual, ambiguous or risky clauses); "
+    "5. 각 당사자의 권리와 의무 (each party's rights and obligations); 6. 발생 가능한 분쟁과 그 예방 방법 (possible disputes and how to "
+    "reduce them); 7. 권장 다음 단계 (suggested next steps). Under heading 3, name only statutes or decisions you have fetched with "
+    "search_law / get_law_text or search_decisions / get_decision_text, verified via legal_analysis, and cite them in 「법명」 제N조 "
+    "or 대법원 ...선고 form, never as a link. If you have not fetched it, do not state what a statute or decision provides; say which "
+    "area of law to check. Quote the document's own words when pointing at a clause. Mirror the language of the document/user."
+)
 
-def _uk_extract_document_text(path: str, fname: str, contents: bytes) -> dict:
-    """Text of an uploaded document (txt, pdf, docx, image OCR, audio transcript). {"text": ...} or {"error": ...}."""
+
+def _extract_document_text(path: str, fname: str, contents: bytes) -> dict:
+    """Text of an uploaded document (txt, pdf, docx, image OCR, audio transcript). {"text": ...} or {"error": ...}.
+
+    Tenant-agnostic — shared by analyze_document_uk and analyze_document_kr (PH's analyze_document
+    keeps its own separate inline copy, left untouched by this extraction)."""
     ext = os.path.splitext(fname)[1].lower()
     if ext == ".txt":
         for enc in ("utf-8", "cp1252", "latin-1"):
@@ -2550,30 +2992,78 @@ def analyze_document_uk(s3_key: str = None, filename: str = None) -> dict:
     try:
         with open(tmp_path, "rb") as f:
             contents = f.read()
-        if len(contents) > _UK_ANALYSIS_MAX_BYTES:
+        if len(contents) > _DOC_ANALYSIS_MAX_BYTES:
             return {"success": False, "error": "File too large. Maximum allowed size is 20MB."}
 
-        extracted = _uk_extract_document_text(tmp_path, fname, contents)
+        extracted = _extract_document_text(tmp_path, fname, contents)
         if extracted.get("error"):
             return {"success": False, "error": extracted["error"]}
         text = (extracted.get("text") or "").strip()
         if not text:
             return {"success": False, "error": "No text could be extracted from the document."}
 
-        truncated = len(text) > _UK_ANALYSIS_CHAR_LIMIT
+        truncated = len(text) > _DOC_ANALYSIS_CHAR_LIMIT
         return {
             "success": True,
             "filename": fname,
             "s3_key": s3_key,
             "char_count": len(text),
             "truncated": truncated,
-            "document_text": text[:_UK_ANALYSIS_CHAR_LIMIT],
+            "document_text": text[:_DOC_ANALYSIS_CHAR_LIMIT],
             "analysis_guide": _UK_ANALYSIS_GUIDE + (
-                f" The text was cut at {_UK_ANALYSIS_CHAR_LIMIT:,} characters, so say the analysis covers only the start." if truncated else ""
+                f" The text was cut at {_DOC_ANALYSIS_CHAR_LIMIT:,} characters, so say the analysis covers only the start." if truncated else ""
             ),
         }
     except Exception as e:
         logging.error(f"[analyze_document_uk] Unexpected error: {e}")
+        return {"success": False, "error": str(e)}
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def analyze_document_kr(s3_key: str = None, filename: str = None) -> dict:
+    """KR sibling of analyze_document_uk. Returns the document's text plus Korean analysis instructions, and no
+    generated analysis: the KR persona may only state law it has fetched, so the model writes the analysis itself
+    from fetched sources."""
+    if not s3_key:
+        return {"success": False, "error": "s3_key is required"}
+    import s3_storage
+
+    fname = filename or os.path.basename(s3_key)
+    tmp_path = os.path.join(tempfile.gettempdir(), os.path.basename(s3_key))
+    if not s3_storage.download_from_s3(s3_key, tmp_path):
+        return {"success": False, "error": "File not found in S3 or S3 is not configured."}
+    try:
+        with open(tmp_path, "rb") as f:
+            contents = f.read()
+        if len(contents) > _DOC_ANALYSIS_MAX_BYTES:
+            return {"success": False, "error": "File too large. Maximum allowed size is 20MB."}
+
+        extracted = _extract_document_text(tmp_path, fname, contents)
+        if extracted.get("error"):
+            return {"success": False, "error": extracted["error"]}
+        text = (extracted.get("text") or "").strip()
+        if not text:
+            return {"success": False, "error": "No text could be extracted from the document."}
+
+        truncated = len(text) > _DOC_ANALYSIS_CHAR_LIMIT
+        return {
+            "success": True,
+            "filename": fname,
+            "s3_key": s3_key,
+            "char_count": len(text),
+            "truncated": truncated,
+            "document_text": text[:_DOC_ANALYSIS_CHAR_LIMIT],
+            "analysis_guide": _KR_ANALYSIS_GUIDE + (
+                f" The text was cut at {_DOC_ANALYSIS_CHAR_LIMIT:,} characters, so say the analysis covers only the start." if truncated else ""
+            ),
+        }
+    except Exception as e:
+        logging.error(f"[analyze_document_kr] Unexpected error: {e}")
         return {"success": False, "error": str(e)}
     finally:
         if os.path.exists(tmp_path):

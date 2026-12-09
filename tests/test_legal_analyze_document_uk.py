@@ -72,11 +72,11 @@ class AnalyzeDocumentUkTests(unittest.TestCase):
             self.assertEqual(uf.analyze_document_uk("uploads/documents/abc-deed.txt")["filename"], "abc-deed.txt")
 
     def test_long_text_is_cut_and_flagged(self):
-        with _FakeS3(("x" * (uf._UK_ANALYSIS_CHAR_LIMIT + 10)).encode()):
+        with _FakeS3(("x" * (uf._DOC_ANALYSIS_CHAR_LIMIT + 10)).encode()):
             result = uf.analyze_document_uk("uploads/long.txt")
         self.assertTrue(result["truncated"])
-        self.assertEqual(len(result["document_text"]), uf._UK_ANALYSIS_CHAR_LIMIT)
-        self.assertEqual(result["char_count"], uf._UK_ANALYSIS_CHAR_LIMIT + 10)
+        self.assertEqual(len(result["document_text"]), uf._DOC_ANALYSIS_CHAR_LIMIT)
+        self.assertEqual(result["char_count"], uf._DOC_ANALYSIS_CHAR_LIMIT + 10)
         self.assertIn("covers only the start", result["analysis_guide"])
 
     def test_latin_1_text_is_decoded(self):
@@ -96,7 +96,7 @@ class AnalyzeDocumentUkTests(unittest.TestCase):
         self.assertIn("not found", result["error"])
 
     def test_oversize_file_is_refused(self):
-        with _FakeS3(b"x"), patch.object(uf, "_UK_ANALYSIS_MAX_BYTES", 0):
+        with _FakeS3(b"x"), patch.object(uf, "_DOC_ANALYSIS_MAX_BYTES", 0):
             result = uf.analyze_document_uk("uploads/big.txt")
         self.assertFalse(result["success"])
         self.assertIn("too large", result["error"])
