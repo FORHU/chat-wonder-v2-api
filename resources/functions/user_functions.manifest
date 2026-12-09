@@ -2018,7 +2018,11 @@
               "Scotland",
               "Northern Ireland"
             ],
-            "description": "Which of these three the case falls under — not the town or city (that's `where`). Work it out from wherever the client is/the matter happened: England or Wales both map to \"England and Wales\". Omit entirely if you don't yet know, or if the client said it happened outside the UK (send outside_uk instead) — never send any other string, the backend rejects anything not in this exact list."
+            "description": "The region of the events in dispute, established by the client's account. A home or mailing address alone does not establish it. Omit when unknown. If the client says the events happened outside the UK, send outside_uk instead."
+          },
+          "location_correction": {
+            "type": "string",
+            "description": "Only when the client explicitly corrects the event location in their latest message: copy that complete message verbatim. Supply where or uk_jurisdiction with the corrected place. Omit for other addresses, uncertainty or an unchanged location."
           },
           "outside_uk": {
             "type": "boolean",

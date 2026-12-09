@@ -60,6 +60,16 @@ class VerifiedUkJurisdictionTests(unittest.TestCase):
     def test_an_unknown_session_drops_the_claim_rather_than_trusting_it(self):
         self.assertIsNone(srv._verified_uk_jurisdiction("no-such-session", "England and Wales"))
 
+    def test_uses_a_grounded_location_correction_after_an_earlier_different_region(self):
+        corrected = "I mixed up the sites. My injury happened in Dundee."
+        state = srv._context.sessions[self.session_id]
+        state.prompt = ["The accident was in Bristol.", corrected]
+        self.assertEqual(srv._verified_uk_jurisdiction(self.session_id, "Scotland", corrected), "Scotland")
+        self.assertIsNone(srv._verified_uk_jurisdiction(self.session_id, "Scotland", "Dundee"))
+        self.assertIsNone(srv._verified_uk_jurisdiction(self.session_id, "England and Wales", state.prompt[0]))
+        state.prompt.append("It was either Glasgow or Belfast.")
+        self.assertIsNone(srv._verified_uk_jurisdiction(self.session_id, "Scotland", state.prompt[-1]))
+
 
 if __name__ == "__main__":
     unittest.main()

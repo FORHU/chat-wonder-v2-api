@@ -53,11 +53,28 @@ class IntakeKrRoutingTests(unittest.TestCase):
         self.assertEqual(persona, "intake_kr")
 
     def test_uk_intake_is_unchanged_without_kr(self):
-        for jurisdiction in (None, "UK", "PH"):
+        for jurisdiction in (None, "UK"):
             persona, _c, tools, addendum = srv.process_persona("[intake] my landlord won't fix the boiler", jurisdiction)
             self.assertEqual(persona, "intake", jurisdiction)
             self.assertIn("case_law_search", {t["function"]["name"] for t in tools})
             self.assertNotIn("KOREA", addendum)
+
+    def test_ph_intake_uses_the_client_story_without_uk_research_or_matching(self):
+        persona, cleaned, tools, prompt = srv.process_persona("[intake] Ako ang tumutulong sa kapatid ko.", " ph ")
+        self.assertEqual(persona, "intake_ph")
+        self.assertEqual(cleaned, "Ako ang tumutulong sa kapatid ko.")
+        self.assertEqual(tools, [])
+        self.assertTrue(srv._is_intake_addendum(prompt))
+        self.assertIn("Filipino", prompt)
+
+    def test_case_file_tasks_keep_the_json_request_for_all_sites(self):
+        for site in ("UK", "KR", "PH"):
+            persona, task, tools, rules = srv.process_persona("[intake file] Check the proposed update.", site)
+            self.assertEqual(tools, [])
+            self.assertEqual(persona, "intake_file")
+            messages = srv.prepare_chat_messages(None, task, rules, persona)
+            self.assertEqual(messages[1], {"role": "user", "content": "Check the proposed update."})
+            self.assertIn("helper", messages[0]["content"])
 
     def test_legal_kr_is_unchanged(self):
         persona, _c, _t, _a = srv.process_persona("[legal ai] 해고 관련 질문", "KR")
