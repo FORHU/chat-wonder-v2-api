@@ -8,6 +8,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 import legal_responses_chain
@@ -158,3 +159,67 @@ class TierTests(unittest.TestCase):
                 self.assertIn((b"x-tier-routing-version", b"1"), ws.extra_headers)
             with client.websocket_connect("/chat-stream") as ws:
                 self.assertNotIn((b"x-tier-routing-version", b"1"), ws.extra_headers)
+
+    def test_artifact_requests_use_the_final_models_chat_arguments(self):
+        artifact = {"turns": [{"speaker": "HOST_A", "text": "Synthetic analysis"}]}
+        requests = []
+
+        def capture(request):
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={
+                "id": "synthetic",
+                "model": requests[-1]["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(artifact)}}],
+            })
+
+        with httpx.Client(transport=httpx.MockTransport(capture)) as transport:
+            client = llm_usage.make_openai_client(
+                api_key="synthetic", base_url="https://example.test/v1", http_client=transport,
+            )
+            state = the_server.ChatState()
+            state.openai_client = client
+            for tenant in ("KR", "UK", None):
+                with self.subTest(tenant=tenant), patch.object(the_server._context, "model", "gpt-4o-mini"):
+                    routing_overrides.bind_signed_tenant(self.site_header(tenant) if tenant else None)
+                    requests.clear()
+                    analysis = "Synthetic analysis with no private case data."
+                    tools = [{"name": "search_law", "result": "Synthetic source"}]
+                    self.assertEqual(the_server._generate_audio_overview_script(analysis, state), artifact)
+                    the_server._generate_structured_data(analysis, state)
+                    the_server._generate_reasoning_explanation("Synthetic question", analysis, [], tools, state)
+                    the_server._generate_decision_records("Synthetic question", analysis, [], tools, state)
+                    self.assertEqual(len(requests), 4)
+                    if tenant:
+                        self.assertEqual(requests[0]["max_completion_tokens"], 8000)
+                        for body in requests:
+                            self.assertEqual(body["model"], "gpt-5.6-luna")
+                            self.assertNotIn("max_tokens", body)
+                            self.assertNotIn("temperature", body)
+                        for body in requests[1:]:
+                            self.assertNotIn("max_completion_tokens", body)
+                    else:
+                        self.assertEqual(requests[0]["max_tokens"], 8000)
+                        self.assertEqual([body["temperature"] for body in requests], [0.4, 0.1, 0.2, 0.2])
+                        for body in requests:
+                            self.assertEqual(body["model"], "gpt-4o-mini")
+                            self.assertNotIn("max_completion_tokens", body)
+
+            requests.clear()
+            tier.text_completion(client, model="gpt-5.6-luna", messages=[], max_tokens=100,
+                                 max_completion_tokens=50, temperature=0.4)
+            self.assertEqual(requests[0]["max_completion_tokens"], 50)
+            self.assertNotIn("max_tokens", requests[0])
+            self.assertNotIn("temperature", requests[0])
+
+            requests.clear()
+            routing_overrides.bind_signed_tenant(self.site_header("KR"))
+            tier.bind(self.token(tenant="KR"))
+            with patch.object(tier, "_callback", side_effect=self.callback):
+                the_server._generate_audio_overview_script("Synthetic analysis", state)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(requests[0]["model"], "gpt-5.6-terra")
+            self.assertEqual(requests[0]["max_completion_tokens"], 24)
+            self.assertEqual(requests[0]["temperature"], 0.4)
+            self.assertNotIn("max_tokens", requests[0])
+            self.assertEqual(self.operations[0][1]["maxOutputTokens"], 4096)
