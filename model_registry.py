@@ -68,6 +68,19 @@ def logprob_capable_prefixes() -> tuple:
     return _LOGPROB_CAPABLE_PREFIXES
 
 
+def requires_responses_api(model: str, *, tools_attached: bool) -> bool:
+    """True if this call must go through /v1/responses regardless of which persona chose
+    `model` -- i.e. `model`'s ModelSpec says Chat Completions can never carry tools for it
+    (tools_require_responses_api_unconditionally), and this call actually has tools attached.
+    Scoped to exactly that field: models with only requires_responses_api_with_reasoning_tools
+    are unaffected here -- shape_chat_args' reasoning_effort="none" fallback already makes them
+    safe on Chat Completions, so a persona-name-based router staying on Chat Completions for
+    those is not a bug this function should flag."""
+    if not tools_attached:
+        return False
+    return model_spec(model).tools_require_responses_api_unconditionally
+
+
 class DeepSeekBlockedError(RuntimeError):
     pass
 
@@ -119,18 +132,28 @@ class ModelSpec:
       models do.
     - uses_max_completion_tokens and supports_temperature_on_chat: Chat Completions
       capabilities for models that reject the legacy cap or custom sampling temperature.
+    - tools_require_responses_api_unconditionally: confirmed live that this model also rejects
+      reasoning_effort="none" as an invalid enum value ("Supported values are: 'low', 'medium',
+      'high', and 'xhigh'"), so shape_chat_args' tools -> reasoning_effort="none" fallback cannot
+      rescue it -- Chat Completions is impossible for this model the instant tools are attached,
+      under every reasoning_effort setting. Implies requires_responses_api_with_reasoning_tools is
+      also True; this field exists only to say the usual fallback does not apply. Use
+      model_registry.requires_responses_api(model, tools_attached=...) rather than reading this
+      field directly.
     """
 
     def __init__(
         self,
         *,
         requires_responses_api_with_reasoning_tools: bool = False,
+        tools_require_responses_api_unconditionally: bool = False,
         supports_temperature_on_responses: bool = True,
         supports_reasoning_effort: bool = True,
         uses_max_completion_tokens: bool = False,
         supports_temperature_on_chat: bool = True,
     ):
         self.requires_responses_api_with_reasoning_tools = requires_responses_api_with_reasoning_tools
+        self.tools_require_responses_api_unconditionally = tools_require_responses_api_unconditionally
         self.supports_temperature_on_responses = supports_temperature_on_responses
         self.supports_reasoning_effort = supports_reasoning_effort
         self.uses_max_completion_tokens = uses_max_completion_tokens
@@ -148,6 +171,66 @@ _MODEL_SPECS = {
         supports_temperature_on_chat=False,
     ),
     "gpt-5.6-terra": ModelSpec(requires_responses_api_with_reasoning_tools=True, supports_temperature_on_responses=False),
+    # gpt-6-luna, gpt-6-sol, gpt-6.1-terra: confirmed live (2026-12-11) -- all three 400 identically
+    # to gpt-5.6-luna/terra on tools+reasoning_effort over Chat Completions ("Function tools with
+    # reasoning_effort are not supported ... To use function tools, use /v1/responses or set
+    # reasoning_effort to 'none'"), and additionally (unlike either 5.6 model) reject any non-default
+    # temperature on BOTH Chat Completions and Responses, and reject max_tokens outright on Chat
+    # Completions ("Unsupported parameter: 'max_tokens' ... Use 'max_completion_tokens' instead").
+    "gpt-6-luna": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    "gpt-6-sol": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    "gpt-6.1-terra": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    # gpt-5.6-sol, gpt-6-sol, gpt-6.1-sol: confirmed live (2026-12-11), same shape as the three
+    # entries above -- tools+reasoning_effort 400s on Chat Completions, temperature is rejected
+    # outright on both Chat Completions and Responses, max_tokens is rejected in favor of
+    # max_completion_tokens. gpt-6.1-sol additionally sets tools_require_responses_api_unconditionally
+    # below: it rejects reasoning_effort="none" too, so the usual fallback can't rescue it.
+    "gpt-5.6-sol": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    "gpt-6-sol": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    "gpt-6.1-sol": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        tools_require_responses_api_unconditionally=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    # gpt-6-astra: confirmed live (2026-12-11), same shape as the entries above -- tools+
+    # reasoning_effort 400s on Chat Completions, temperature is rejected outright on both Chat
+    # Completions and Responses, max_tokens is rejected in favor of max_completion_tokens. Also
+    # sets tools_require_responses_api_unconditionally: rejects reasoning_effort="none" too, so
+    # the usual fallback can't rescue it.
+    "gpt-6-astra": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        tools_require_responses_api_unconditionally=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
     "deepseek-chat": ModelSpec(supports_reasoning_effort=False),
     "deepseek-reasoner": ModelSpec(supports_reasoning_effort=False),
 }
