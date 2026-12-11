@@ -148,6 +148,30 @@ _MODEL_SPECS = {
         supports_temperature_on_chat=False,
     ),
     "gpt-5.6-terra": ModelSpec(requires_responses_api_with_reasoning_tools=True, supports_temperature_on_responses=False),
+    # gpt-6-luna, gpt-6-sol, gpt-6.1-terra: confirmed live (2026-12-11) -- all three 400 identically
+    # to gpt-5.6-luna/terra on tools+reasoning_effort over Chat Completions ("Function tools with
+    # reasoning_effort are not supported ... To use function tools, use /v1/responses or set
+    # reasoning_effort to 'none'"), and additionally (unlike either 5.6 model) reject any non-default
+    # temperature on BOTH Chat Completions and Responses, and reject max_tokens outright on Chat
+    # Completions ("Unsupported parameter: 'max_tokens' ... Use 'max_completion_tokens' instead").
+    "gpt-6-luna": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    "gpt-6-sol": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    "gpt-6.1-terra": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
     "deepseek-chat": ModelSpec(supports_reasoning_effort=False),
     "deepseek-reasoner": ModelSpec(supports_reasoning_effort=False),
 }
