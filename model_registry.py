@@ -172,6 +172,36 @@ _MODEL_SPECS = {
         supports_temperature_on_chat=False,
         supports_temperature_on_responses=False,
     ),
+    # gpt-5.6-sol, gpt-6-sol, gpt-6.1-sol: confirmed live (2026-12-11), same shape as the three
+    # entries above -- tools+reasoning_effort 400s on Chat Completions, temperature is rejected
+    # outright on both Chat Completions and Responses, max_tokens is rejected in favor of
+    # max_completion_tokens. CAVEAT, confirmed live and NOT fixed by this spec: gpt-6.1-sol
+    # additionally rejects reasoning_effort="none" as an invalid enum value ("Supported values
+    # are: 'low', 'medium', 'high', and 'xhigh'"), so shape_chat_args' tools -> reasoning_effort
+    # "none" fallback below cannot rescue a tools call for gpt-6.1-sol specifically -- it still
+    # 400s, just on the enum value instead of the tools/reasoning_effort conflict. gpt-6.1-sol
+    # cannot use function tools over Chat Completions at all, under any reasoning_effort; only
+    # requires_responses_api_with_reasoning_tools's actual job (telling a caller to route to
+    # /v1/responses instead) protects it. ModelSpec has no field for "no valid 'none' value" --
+    # that gap, not this entry, is what would need fixing if a caller depends on the fallback.
+    "gpt-5.6-sol": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    "gpt-6-sol": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
+    "gpt-6.1-sol": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
     "deepseek-chat": ModelSpec(supports_reasoning_effort=False),
     "deepseek-reasoner": ModelSpec(supports_reasoning_effort=False),
 }
