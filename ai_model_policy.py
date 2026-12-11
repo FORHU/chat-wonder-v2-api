@@ -7,7 +7,7 @@ import time
 import urllib.request
 
 FALLBACK = "gpt-5.6-luna"
-OPENAI = frozenset({FALLBACK, "gpt-6-luna", "gpt-5.6-terra"})
+OPENAI = frozenset({FALLBACK, "gpt-6-luna", "gpt-5.6-terra", "gpt-6-astra"})
 CATALOG = OPENAI | {"deepseek-chat", "deepseek-reasoner"}
 _lock = threading.Lock()
 _expires = 0.0
