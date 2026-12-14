@@ -207,6 +207,13 @@ class IntakeKrLanguageTests(unittest.TestCase):
         state.generated = [ai_said]
         return state
 
+    def test_ph_intake_keeps_short_taglish_replies_in_context(self):
+        state = self._conversation("Nangungupahan ako sa Cebu City.", "Ano ang gusto mong paghandaan?")
+        state.jurisdiction = "PH"
+        self.assertEqual(self._language_line("intake_ph", "₱3,000", state), "tl")
+        self.assertEqual(self._language_line("intake_ph", "Wala pa po."), "tl")
+        self.assertEqual(self._language_line("intake_ph", "I rent in Manila"), "en")
+
     def test_a_korean_message_is_answered_in_korean(self):
         # Three words: the short-query default would otherwise force English.
         self.assertEqual(self._language_line("intake_kr", "월급을 못 받았어요"), "ko")
