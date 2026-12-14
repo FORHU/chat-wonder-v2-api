@@ -29,20 +29,54 @@ class IntakeConversationTextTests(unittest.TestCase):
         self.assertIn("Assistant: Where are you based?", text)
 
 
+class RepeatedRegionTests(unittest.TestCase):
+    def test_changes_only_the_question_when_incident_place_is_sourced(self):
+        state = srv.ChatState()
+        state.current_query = "The van broke down in Cardiff."
+        state.openai_client = _fake_json_client('{"town":"Cardiff","quote":"The van broke down in Cardiff.","nextQuestion":"When did the breakdown happen?"}')
+        reply = "A dated receipt can help. Which part of the UK did this happen in?"
+        self.assertEqual(srv._finalize_intake_citations(reply, [], state), "A dated receipt can help. When did the breakdown happen?")
+
+    def test_unrelated_address_or_unsourced_location_keeps_the_question(self):
+        state = srv.ChatState()
+        state.current_query = "I live in Cardiff. The van broke down while I was travelling."
+        reply = "Which part of the UK did this happen in?"
+        for payload in ('{}', '{"town":"Cardiff","quote":"I broke down in Cardiff","nextQuestion":"When did it happen?"}'):
+            state.openai_client = _fake_json_client(payload)
+            self.assertEqual(srv._finalize_intake_citations(reply, [], state), reply)
+
+
 class GenerateIntakeSuggestionsTests(unittest.TestCase):
     def test_returns_empty_list_when_the_assistant_has_not_spoken_yet(self):
         state = srv.ChatState()
         self.assertEqual(srv._generate_intake_suggestions(state), [])
 
-    def test_returns_suggestions_capped_at_four(self):
+    def test_open_question_offers_help_without_suggesting_facts(self):
+        state = srv.ChatState()
+        state.prompt = ["I have the move-in inventory."]
+        state.generated = ["What did the garden look like at handover?"]
+        help_question = "What could I check in the inventory?"
+        state.openai_client = _fake_json_client('{"suggestions":["It was overgrown","What could I check in the inventory?","What could I check in the inventory?"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), [help_question])
+
+    def test_returns_at_most_two_distinct_help_questions(self):
         state = srv.ChatState()
         state.prompt = ["my landlord won't fix the boiler"]
         state.generated = ["When did you first report it?"]
-        payload = '{"suggestions": ["Last week", "Last month", "Over a month ago", "I have not reported it yet", "Extra one"]}'
+        payload = '{"suggestions": ["Where could I check the date?", "Would an estimate help?", "What if I have no written record?"]}'
         state.openai_client = _fake_json_client(payload)
         suggestions = srv._generate_intake_suggestions(state)
-        self.assertEqual(len(suggestions), 4)
-        self.assertIn("Last week", suggestions)
+        self.assertEqual(len(suggestions), 2)
+        self.assertIn("Where could I check the date?", suggestions)
+
+    def test_factual_choices_must_be_named_together_in_the_question(self):
+        state = srv.ChatState()
+        state.prompt = ["My employer got in touch."]
+        state.generated = ["Was that by email or by phone?"]
+        state.openai_client = _fake_json_client('{"options":["email","by phone"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), ["email", "by phone"])
+        state.openai_client = _fake_json_client('{"options":["post","by phone"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), [])
 
     def test_empty_suggestions_list_is_returned_as_is_not_an_error(self):
         state = srv.ChatState()
@@ -106,28 +140,25 @@ class GenerateIntakeSuggestionsTests(unittest.TestCase):
             # The prompt wraps its lines, so a marker may span a line break.
             self.assertIn(marker, " ".join(prompt.split()))
 
-    def test_the_suggestions_prompt_refuses_a_compound_question(self):
-        """2026-11-24: live QA caught CW asking "roughly when this happened, and where in the
-        UK you are?" -- not the dedicated jurisdiction question (so the marker short-circuit
-        above doesn't apply), but still two distinct facts bundled into one question. The
-        suggestions this produced mixed date options and a place option in one flat list, with
-        no way to answer both -- the suggestions prompt must refuse to suggest anything for a
-        question shaped like this, same principle as never splitting a compound option."""
-        prompt = srv._intake_suggestions_prompt("irrelevant for this check")
-        self.assertIn("bundles two distinct asks together", prompt)
-        self.assertIn("more than one distinct fact", prompt)
+    def test_closed_turn_and_previous_question_do_not_resurface_suggestions(self):
+        state = srv.ChatState()
+        state.generated = ["Which city or province in Korea did this happen in? We can stop here."]
+        state.openai_client = _fake_json_client('{"suggestions":["Where could I check the date?"],"focus":"earlier question"}')
+        self.assertEqual(srv._generate_intake_suggestions(state), [])
 
-    def test_the_suggestions_prompt_forbids_inventing_a_name_nobody_gave(self):
-        """2026-11-24: live QA caught suggestions inventing four plausible-sounding but entirely
-        fictional moving-company names ("ABC Movers", "XYZ Relocation Services", ...) for "what's
-        the name of the moving company you booked?" -- nobody had named a company anywhere in the
-        conversation, so every suggestion was fabricated; tapping one would have written a made-up
-        company name straight into the case record."""
-        prompt = srv._intake_suggestions_prompt("irrelevant for this check")
-        self.assertIn("hasn't been named yet anywhere in the conversation", prompt)
-        self.assertIn("ABC Movers", prompt)
-        self.assertIn("not taking their situation seriously", prompt)
-        self.assertIn("return an empty list for this shape of question", prompt)
+    def test_a_declarative_invitation_can_offer_help_with_the_named_gap(self):
+        state = srv.ChatState()
+        state.prompt = ["I have the handover inventory."]
+        state.generated = ["A useful next detail is the date it was signed."]
+        state.openai_client = _fake_json_client('{"focus":"the date it was signed","suggestions":["Where could I check the date?"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), ["Where could I check the date?"])
+
+    def test_drops_the_interviewer_question_and_a_guessed_amount(self):
+        state = srv.ChatState()
+        state.prompt = ["My final wages never came."]
+        state.generated = ["When were they due?"]
+        state.openai_client = _fake_json_client('{"suggestions":["When were they due?","Was it 500?","Could I use a pay period?"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), ["Could I use a pay period?"])
 
 
 class BuildIntakeSuggestionsPayloadTests(unittest.TestCase):
@@ -139,9 +170,9 @@ class BuildIntakeSuggestionsPayloadTests(unittest.TestCase):
         state = srv.ChatState()
         state.prompt = ["my landlord won't fix the boiler"]
         state.generated = ["When did you first report it?"]
-        state.openai_client = _fake_json_client('{"suggestions": ["Last week", "Last month"]}')
+        state.openai_client = _fake_json_client('{"suggestions": ["What if I only remember the month?"]}')
         payload = srv._build_intake_suggestions_payload(state)
-        self.assertEqual(payload, {"suggestions": ["Last week", "Last month"]})
+        self.assertEqual(payload, {"suggestions": ["What if I only remember the month?"]})
 
     def test_sends_an_explicit_empty_list_rather_than_none_when_nothing_is_confident(self):
         state = srv.ChatState()
