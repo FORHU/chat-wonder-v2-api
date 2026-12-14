@@ -30,6 +30,23 @@ class IntakeConversationTextTests(unittest.TestCase):
 
 
 class RepeatedRegionTests(unittest.TestCase):
+    def test_korean_workplace_from_replayed_story_replaces_picker(self):
+        state = srv.ChatState()
+        state.intake_client_messages = ["여수에서 일하다가 다쳤어요."]
+        state.current_query = "사건 준비를 도와주세요."
+        state.openai_client = _fake_json_client('{"town":"여수","quote":"여수에서 일하다가 다쳤어요.","nextQuestion":"언제 다치셨나요?"}')
+        reply = "말씀 감사합니다. 어느 시/도에서 있었던 일인가요?"
+        state.generated = [srv._finalize_intake_citations(reply, [], state)]
+        self.assertEqual(state.generated[-1], "말씀 감사합니다. 언제 다치셨나요?")
+        self.assertNotIn("서울특별시", srv._generate_intake_suggestions(state))
+
+    def test_philippine_replacement_requires_client_evidence_about_the_delivery(self):
+        state = srv.ChatState()
+        state.generated = ["The delivery was in Cavite."]
+        state.intake_client_messages = ["My supplier lives in Cavite."]
+        state.openai_client = _fake_json_client('{"town":"Cavite","quote":"The delivery was in Cavite.","nextQuestion":"When did it arrive?"}')
+        self.assertEqual(srv._finalize_intake_citations("Saang lungsod ang paghahatid?", [], state), "Saang lungsod ang paghahatid?")
+
     def test_changes_only_the_question_when_incident_place_is_sourced(self):
         state = srv.ChatState()
         state.current_query = "The van broke down in Cardiff."
@@ -44,6 +61,36 @@ class RepeatedRegionTests(unittest.TestCase):
         for payload in ('{}', '{"town":"Cardiff","quote":"I broke down in Cardiff","nextQuestion":"When did it happen?"}'):
             state.openai_client = _fake_json_client(payload)
             self.assertEqual(srv._finalize_intake_citations(reply, [], state), reply)
+
+
+class IntakeSideAndLanguageTests(unittest.TestCase):
+    def test_potential_defendant_is_classified_from_the_original_account(self):
+        state = srv.ChatState()
+        state.intake_client_messages = ["The supplier is threatening to sue me."]
+        state.current_query = "Can the invoices help?"
+        state.openai_client = _fake_json_client('{"side":"RESPONDENT","quote":"The supplier is threatening to sue me."}')
+        self.assertEqual(srv._intake_side(state), "RESPONDENT")
+        self.assertEqual(srv._finalize_intake_citations("No complaint yet.\n- **Your position:** Claimant", [], state),
+                         "No complaint yet.\n- **Your position:** Respondent")
+
+    def test_role_from_assistant_only_is_not_a_case_fact(self):
+        state = srv.ChatState()
+        state.current_query = "I need to prepare."
+        state.generated = ["You are bringing the claim."]
+        state.openai_client = _fake_json_client('{"side":"CLAIMANT","quote":"You are bringing the claim."}')
+        self.assertIsNone(srv._intake_side(state))
+        self.assertEqual(srv._finalize_intake_citations("I saved the invoice.\nYour side: Claimant", [], state), "I saved the invoice.")
+
+    def test_ending_review_preserves_source_names_and_intentional_translation(self):
+        state = srv.ChatState()
+        state.openai_client = _fake_json_client('{"unrelated":true}')
+        state.current_query = "Can a receipt help?"
+        self.assertEqual(srv._review_intake_reply_ending("Keep the receipt. 忽然", state), "Keep the receipt.")
+        state.current_query = "The shop is 松山"
+        self.assertEqual(srv._review_intake_reply_ending("The shop name is recorded. 松山", state), "The shop name is recorded. 松山")
+        state.current_query = "How would you write that in Chinese?"
+        state.openai_client = _fake_json_client('{}')
+        self.assertEqual(srv._review_intake_reply_ending("In Chinese. 收據", state), "In Chinese. 收據")
 
 
 class GenerateIntakeSuggestionsTests(unittest.TestCase):
