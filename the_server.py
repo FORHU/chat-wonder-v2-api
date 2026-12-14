@@ -3807,6 +3807,15 @@ def reason_loop(state, query: str, session_id: str = None, tools: list = None, a
         # /v1/chat/completions is rejected outright — route through /v1/responses instead,
         # which is what actually lets INTAKE_REASONING_EFFORT be anything but "none".
         result = legal_responses_chain.run_function_chain_responses(state, messages, session_id=session_id, tools=tools, query=query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=_auto_approval, persona=persona, **_chain_kwargs)
+    elif model_registry.requires_responses_api(_model, tools_attached=bool(tools) if tools is not None else bool(_context.fun_manifest)) and not _force_completions:
+        # Model-driven safety net, independent of persona: gpt-6-astra/gpt-6.1-sol 400 on every
+        # Chat Completions call that carries tools, under any reasoning_effort, so route through
+        # /v1/responses even for personas the two checks above don't cover (e.g. "auto" or any
+        # other non-legal/intake persona on this shared backend). Not gated by
+        # _legal_use_responses_api() on purpose: that env var is a rollback lever for the legal
+        # Responses migration; for these two models there is no Chat Completions fallback to roll
+        # back to, so disabling Responses here would make every such turn 400 unconditionally.
+        result = legal_responses_chain.run_function_chain_responses(state, messages, session_id=session_id, tools=tools, query=query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=_auto_approval, persona=persona, **_chain_kwargs)
     else:
         result = run_function_chain(state, messages, session_id=session_id, tools=tools, query=query, model=_model, reasoning_effort=_reasoning_effort, temperature=_temperature, auto_approval=_auto_approval, persona=persona, **_chain_kwargs)
     _broadcast_turn_confidence(state, session_id)
@@ -4196,6 +4205,10 @@ async def streaming_reason_loop(state, query: str, session_id: str = None, tools
         chain = legal_responses_chain.streaming_run_function_chain_responses(state, messages, session_id=session_id, tools=tools, query=query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=_auto_approval, force_first_tool=_research, persona=persona, **_chain_kwargs)
     elif persona in INTAKE_PERSONAS and _legal_use_responses_api() and not _force_completions:
         # Same reason as reason_loop's non-streaming branch — see _intake_model_override.
+        chain = legal_responses_chain.streaming_run_function_chain_responses(state, messages, session_id=session_id, tools=tools, query=query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=_auto_approval, persona=persona, **_chain_kwargs)
+    elif model_registry.requires_responses_api(_model, tools_attached=bool(tools) if tools is not None else bool(_context.fun_manifest)) and not _force_completions:
+        # See reason_loop's identical generic branch: model-driven safety net, independent of
+        # persona, for the two models with no Chat Completions fallback at all once tools attach.
         chain = legal_responses_chain.streaming_run_function_chain_responses(state, messages, session_id=session_id, tools=tools, query=query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=_auto_approval, persona=persona, **_chain_kwargs)
     else:
         chain = streaming_run_function_chain(state, messages, session_id=session_id, tools=tools, query=query, model=_model, reasoning_effort=_reasoning_effort, temperature=_temperature, auto_approval=_auto_approval, persona=persona, **_chain_kwargs)
@@ -4852,12 +4865,20 @@ def approve(request: ApproveRequest):
     # call argument, not shared state, so it can't leak into or be reset by any other request.
     available_manifest = [t for t in _context.fun_manifest if t["function"]["name"] in (tools or [])] if tools else _context.fun_manifest
     _resume_query = _display_query(state.prompt[-1]) if state.prompt else ""
-    _resume_persona = "legal" if (addendum_override and "LEGAL ASSISTANT MODE" in addendum_override) else "auto"
+    _resume_legal_mode = bool(addendum_override and "LEGAL ASSISTANT MODE" in addendum_override)
+    _resume_is_intake = _is_intake_addendum(addendum_override)
+    _resume_persona = "legal" if _resume_legal_mode else ("intake" if _resume_is_intake else "auto")
     _model, _reasoning_effort, _temperature, _max_chains = _legal_model_override(_resume_persona, state, session_id=session_id)
+    if _resume_is_intake:
+        # _legal_model_override only knows legal/legal_uk/legal_kr (returns Nones for "intake");
+        # match reason_loop's own pattern (3779-3781) and pull intake's model/effort pin instead.
+        _model, _reasoning_effort = _intake_model_override(_resume_persona, session_id, _resume_query)
     _chain_kwargs = {"max_chains": _max_chains} if _max_chains is not None else {}
-    if _resume_persona == "legal":
+    if _resume_legal_mode:
         _chain_kwargs["verify"] = make_legal_verifier(state, query=_resume_query)
-    if _resume_persona == "legal" and _legal_use_responses_api():
+    _tools_attached = bool(available_manifest)
+    if ((_resume_legal_mode or _resume_is_intake) and _legal_use_responses_api()) \
+            or model_registry.requires_responses_api(_model, tools_attached=_tools_attached):
         cont_result = legal_responses_chain.run_function_chain_responses(state, messages, session_id=session_id, tools=available_manifest, query=_resume_query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=True, persona=_resume_persona, **_chain_kwargs)
     else:
         cont_result = run_function_chain(state, messages, session_id=session_id, tools=available_manifest, query=_resume_query, model=_model, reasoning_effort=_reasoning_effort, temperature=_temperature, auto_approval=True, persona=_resume_persona, **_chain_kwargs)
@@ -5016,16 +5037,23 @@ async def chat_stream(websocket: WebSocket):
                 full_response = ""
                 _legal_mode = bool(addendum_override and "LEGAL ASSISTANT MODE" in addendum_override)
                 _is_intake_resume = _is_intake_addendum(addendum_override)
-                _model, _reasoning_effort, _temperature, _max_chains = _legal_model_override("legal" if _legal_mode else "auto", state, session_id=session_id)
+                _resume_persona = "legal" if _legal_mode else ("intake" if _is_intake_resume else "auto")
+                _model, _reasoning_effort, _temperature, _max_chains = _legal_model_override(_resume_persona, state, session_id=session_id)
                 _chain_kwargs = {"max_chains": _max_chains} if _max_chains is not None else {}
                 _resume_query = _display_query(state.prompt[-1]) if state.prompt else ""
+                if _is_intake_resume:
+                    # _legal_model_override only knows legal/legal_uk/legal_kr; match reason_loop's
+                    # own pattern (3779-3781) and pull intake's model/effort pin instead.
+                    _model, _reasoning_effort = _intake_model_override(_resume_persona, session_id, _resume_query)
                 if _legal_mode:
                     _chain_kwargs["verify"] = make_legal_verifier(state, query=_resume_query)
+                _tools_attached = bool(available_manifest)
                 try:
-                    if _legal_mode and _legal_use_responses_api():
-                        _resume_chain = legal_responses_chain.streaming_run_function_chain_responses(state, messages, session_id=session_id, tools=available_manifest, query=_resume_query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=True, persona=("legal" if _legal_mode else "auto"), **_chain_kwargs)
+                    if ((_legal_mode or _is_intake_resume) and _legal_use_responses_api()) \
+                            or model_registry.requires_responses_api(_model, tools_attached=_tools_attached):
+                        _resume_chain = legal_responses_chain.streaming_run_function_chain_responses(state, messages, session_id=session_id, tools=available_manifest, query=_resume_query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=True, persona=_resume_persona, **_chain_kwargs)
                     else:
-                        _resume_chain = streaming_run_function_chain(state, messages, session_id=session_id, tools=available_manifest, query=_resume_query, model=_model, reasoning_effort=_reasoning_effort, temperature=_temperature, auto_approval=True, persona=("legal" if _legal_mode else "auto"), **_chain_kwargs)
+                        _resume_chain = streaming_run_function_chain(state, messages, session_id=session_id, tools=available_manifest, query=_resume_query, model=_model, reasoning_effort=_reasoning_effort, temperature=_temperature, auto_approval=True, persona=_resume_persona, **_chain_kwargs)
                     async for chunk in _resume_chain:
                         if chunk.startswith("__HITL__"):
                             hitl_data = json.loads(chunk[8:])

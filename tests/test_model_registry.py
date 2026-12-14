@@ -132,5 +132,28 @@ class ModelSpecTests(unittest.TestCase):
         self.assertFalse(mr.model_spec("deepseek-reasoner").supports_reasoning_effort)
 
 
+class RequiresResponsesApiTests(unittest.TestCase):
+    def test_true_only_for_astra_and_sol_with_tools_attached(self):
+        for model in ("gpt-6-astra", "gpt-6.1-sol"):
+            with self.subTest(model=model):
+                self.assertTrue(mr.requires_responses_api(model, tools_attached=True))
+                self.assertFalse(mr.requires_responses_api(model, tools_attached=False))
+
+    def test_false_for_the_six_rescuable_models_and_unknown_models(self):
+        for model in ("gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-luna", "gpt-6-sol",
+                      "gpt-6.1-terra", "gpt-5.6-sol", "some-future-model"):
+            with self.subTest(model=model):
+                self.assertFalse(mr.requires_responses_api(model, tools_attached=True))
+
+    def test_model_spec_field_defaults_false(self):
+        self.assertFalse(mr.model_spec("gpt-4o").tools_require_responses_api_unconditionally)
+        self.assertFalse(mr._DEFAULT_MODEL_SPEC.tools_require_responses_api_unconditionally)
+
+    def test_astra_and_sol_still_require_responses_api_with_reasoning_tools_too(self):
+        for model in ("gpt-6-astra", "gpt-6.1-sol"):
+            with self.subTest(model=model):
+                self.assertTrue(mr.model_spec(model).requires_responses_api_with_reasoning_tools)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,10 @@ from dataclasses import dataclass
 import model_registry
 import routing_overrides
 
-_MODELS = {"gpt-5.6-terra", "deepseek-chat", "deepseek-reasoner"}
+_MODELS = {
+    "gpt-5.6-terra", "gpt-6-luna", "gpt-6.1-terra", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol",
+    "deepseek-chat", "deepseek-reasoner",
+}
 _PERSONAS = {"PH": "legal", "UK": "legal_uk", "KR": "legal_kr"}
 
 
