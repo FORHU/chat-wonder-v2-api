@@ -33,6 +33,18 @@ KR_CASE_AREA_CODES = (
 
 
 class IntakeKrRoutingTests(unittest.TestCase):
+    def test_an_explicit_pause_keeps_the_direct_answer_without_a_parting_question(self):
+        for message, answer in (
+            ("Can I upload it later? Let's pause here for today.", "Yes, you can add it later."),
+            ("급여명세서는 나중에 올려도 될까요? 오늘은 여기서 그만할게요.", "네, 나중에 올리셔도 돼요."),
+            ("Puwede ko bang idagdag bukas? Dito muna tayo ngayon.", "Oo, puwede mo itong idagdag bukas."),
+        ):
+            language = srv._intake_pause_language(message)
+            self.assertIsNotNone(language)
+            self.assertEqual(srv._finish_intake_pause(answer + "\n\nBefore we pause, when was payment due?", language), answer)
+        for ordinary in ('He said "let\'s stop here for today".', "Can I stop a payment?", "I will upload the payslip later."):
+            self.assertIsNone(srv._intake_pause_language(ordinary))
+
     def test_intake_tag_with_kr_jurisdiction_resolves_to_intake_kr(self):
         persona, cleaned, tools, addendum = srv.process_persona("[intake] 사장님이 월급을 안 줘요", "KR")
         self.assertEqual(persona, "intake_kr")
@@ -63,7 +75,7 @@ class IntakeKrRoutingTests(unittest.TestCase):
         persona, cleaned, tools, prompt = srv.process_persona("[intake] Ako ang tumutulong sa kapatid ko.", " ph ")
         self.assertEqual(persona, "intake_ph")
         self.assertEqual(cleaned, "Ako ang tumutulong sa kapatid ko.")
-        self.assertEqual(tools, [])
+        self.assertEqual({t["function"]["name"] for t in tools}, {"create_case", "mark_case_ready", "search_jurisprudence", "get_case", "search_republic_acts", "get_republic_act"})
         self.assertTrue(srv._is_intake_addendum(prompt))
         self.assertIn("Filipino", prompt)
 
@@ -144,7 +156,7 @@ class IntakeKrPromptTests(unittest.TestCase):
     def test_keeps_the_uk_intakes_interviewing_rules(self):
         for rule in (
             "the single worst thing this mode can do",
-            "Never ask about anything on that list",
+            "Use those answers without requesting them again",
             "call `mark_case_ready()`",
             "never more than once within the same reply",
             "only ever narrate a successful write",

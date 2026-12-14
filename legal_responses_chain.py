@@ -667,6 +667,7 @@ async def streaming_run_function_chain_responses(
     not tied to Chat Completions' event shape) to bridge the Responses stream.
     """
     from the_server import (
+        INTAKE_PERSONAS,
         _astream_llm,
         _context,
         _describe_tool_args,
@@ -844,7 +845,12 @@ async def streaming_run_function_chain_responses(
             broadcast_trace("cognition", "\n".join(_why_lines), session_id, summary=_tool_summary)
             await asyncio.sleep(0)
 
-        if last_response.strip():
+        if function_call and persona in INTAKE_PERSONAS and last_response.strip():
+            # The client receives the final reply after the tool has returned. Discard any
+            # preliminary prose already buffered for this pass, including provisional questions.
+            yield DRAFT_DISCARD
+            full_response = ""
+        elif last_response.strip():
             full_response = last_response.strip()
 
         if _verify_step_id and last_response.strip():

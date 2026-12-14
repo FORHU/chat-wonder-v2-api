@@ -1045,7 +1045,8 @@ def process_persona(user_input: str, jurisdiction: str = None):
     elif user_input.lower().startswith("[intake]") and (jurisdiction or "").strip().upper() == "PH":
         persona = "intake_ph"
         user_input = user_input[len("[intake]"):].strip()
-        filtered_tools = []
+        ph_intake_tools = {"create_case", "mark_case_ready", "search_republic_acts", "get_republic_act", "search_jurisprudence", "get_case"}
+        filtered_tools = [t for t in _context.all_fun_manifest if t["function"]["name"] in ph_intake_tools]
         with open("resources/prompts/intake_prompt_ph.txt", encoding="utf-8") as prompt:
             addendum_override = prompt.read()
     elif user_input.lower().startswith("[intake kr]") or (user_input.lower().startswith("[intake]") and _kr_jurisdiction):
@@ -1113,6 +1114,11 @@ def process_persona(user_input: str, jurisdiction: str = None):
         except Exception as e:
             logging.error(f"Failed to load intake_prompt.txt: {e}")
 
+    if persona in INTAKE_PERSONAS:
+        with open("resources/prompts/intake_follow_up.txt", encoding="utf-8") as prompt:
+            addendum_override = (addendum_override or "") + "\n\n" + prompt.read()
+        if _intake_pause_language(user_input):
+            addendum_override += "\nThe client explicitly paused this interview. Answer any direct question, preserve their corrections, then stop without a follow-up or a parting question."
     return persona, user_input, filtered_tools, addendum_override
 
 # ---------------------------------------------------------------------------
@@ -1946,6 +1952,35 @@ def _strip_leaked_reason_lines(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
+def _intake_pause_language(message: str):
+    # Match an instruction to this interview in the client's own voice. A quoted instruction
+    # from the other party, stopping a payment, or deferring one document is a case detail.
+    text = re.sub(r'"[^"]*"|“[^”]*”|「[^」]*」', "", message or "").strip()
+    text = re.sub(r"^\[intake(?: kr)?\]\s*", "", text, flags=re.I)
+    boundary = r"(?:^|[.!?。！？,;\n]\s*)"
+    end = r"\s*[.!?。！？]*\s*$"
+    for lang, phrase in (
+        ("en", r"(?:please\s+)?(?:let['’]s|can we|could we|I(?:'d like| want| need) to|we can)\s+(?:pause|stop)(?:\s+(?:here|the interview|for (?:today|now)))*|(?:please\s+)?pause(?: here| for now)?"),
+        ("tl", r"(?:dito|hanggang dito) muna(?: tayo| ako)?(?: ngayon| sa ngayon| po)*|(?:itigil|ihinto) muna natin(?: ang (?:usapan|interview))?"),
+        ("ko", r"(?:오늘은?\s*)?(?:여기(?:서|까지)\s*)?(?:그만(?:할게요|하겠습니다|하고 싶어요)|마칠게요|멈출게요|쉬고 싶어요)|오늘은?\s*여기까지(?:요| 할게요| 하겠습니다)?"),
+    ):
+        if re.search(boundary + "(?:" + phrase + ")" + end, text, flags=re.I):
+            return lang
+    return None
+
+
+def _finish_intake_pause(reply: str, language: str) -> str:
+    # Intake buffers the answer before delivery. Keep the direct answer and any recorded
+    # correction while removing a trailing interview question on an explicitly paused turn.
+    parts = re.split(r"(?<=[.!?。！？])\s+|\n+", reply.strip())
+    while parts and parts[-1].rstrip("*_ ").endswith(("?", "？")):
+        parts.pop()
+    remaining = " ".join(parts).strip()
+    if remaining:
+        return remaining
+    return {"en": "We can pause here.", "tl": "Sige, dito muna tayo.", "ko": "네, 오늘은 여기까지 할게요."}[language]
+
+
 def _finalize_intake_citations(text: str, search_results, state=None) -> str:
     """Citation gate for intake's general-rights answers — deliberately NOT
     _finalize_legal_response: no verifier/refine loop, no doctrine guards (those police
@@ -1966,7 +2001,8 @@ def _finalize_intake_citations(text: str, search_results, state=None) -> str:
 
     out = _dedupe_repeated_citation_links(out)
     out = _redact_document_ids(out, state)
-    return out
+    pause = _intake_pause_language(getattr(state, "current_query", ""))
+    return _finish_intake_pause(out, pause) if pause and out.rstrip("*_ ").endswith(("?", "？")) else out
 
 # ---------------------------------------------------------------------------
 # System prompts
@@ -2274,9 +2310,9 @@ def _document_context_injection(persona: str, document_context: str) -> str:
         )
     elif persona in INTAKE_PERSONAS:
         label = (
-            "\n\n[CASE CONTEXT — facts the user already gave when they opened this case (kind "
-            "of problem, jurisdiction, parties, notes). Already answered — do not ask for any "
-            "of it again. A more recent client correction takes precedence. Ask about a gap only when it helps with the current exchange.]\n"
+            "\n\n[CASE CONTEXT — confirmed facts, open questions and source documents. "
+            "Do not re-ask confirmed facts. Read Still open and possibleNextDetails as questions "
+            "to pursue after checking the client's latest words and the evidence.]\n"
         )
     else:
         label = (
@@ -4039,7 +4075,12 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
             broadcast_trace("cognition", "\n".join(_why_lines), session_id, summary=_tool_summary)
             await asyncio.sleep(0)
 
-        if last_response.strip():
+        if function_call["name"] and persona in INTAKE_PERSONAS and last_response.strip():
+            # The client receives the final reply after the tool has returned. Discard any
+            # preliminary prose already buffered for this pass, including provisional questions.
+            yield DRAFT_DISCARD
+            full_response = ""
+        elif last_response.strip():
             full_response = last_response.strip()
 
         if _verify_step_id and last_response.strip():
@@ -5459,7 +5500,7 @@ async def chat_stream(websocket: WebSocket):
                 # the mind-map/reasoning extras below -- never allowed to fail the turn itself.
                 # #157's fields/missing is deliberately NOT sent from here -- ilovelawyer-api's
                 # existing ClientIntakeSvc already derives it without a second LLM call.
-                if persona in INTAKE_PERSONAS:
+                if persona in INTAKE_PERSONAS and not _intake_pause_language(user_input):
                     try:
                         intake_suggestions_payload = _build_intake_suggestions_payload(state)
                     except Exception as e:
