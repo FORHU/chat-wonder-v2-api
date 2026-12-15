@@ -803,3 +803,6 @@ ssm-params.json
 # Local scratch git worktrees (superpowers subagent-driven-development)
 .worktrees/
 /plans/
+/__pycache__
+/graphify-out
+/__pycache__
