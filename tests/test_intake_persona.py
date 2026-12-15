@@ -205,7 +205,7 @@ class IntakeWiringTests(unittest.TestCase):
         flat = addendum.replace("\n", " ")
         self.assertIn("something has gone wrong and they need help", flat)
         self.assertIn("never a formula you repeat identically every time", flat)
-        self.assertIn("never stack more than one of these in a single message", flat)
+        self.assertIn("follow that answer with one short, relevant question", flat)
 
     def test_the_prompt_forbids_bundling_two_form_fields_into_one_question(self):
         """2026-11-24: live QA caught CW asking "who owes you the money and what it relates
@@ -231,8 +231,8 @@ class IntakeWiringTests(unittest.TestCase):
         # 2026-11-12 follow-up: answering the question must not mean dropping the interview —
         # intake should still softly carry it toward what's still needed, just never instead of
         # answering, and never as a demand that crowds out the answer.
-        self.assertIn("gently carry the conversation toward whatever you still", flat)
-        self.assertIn("not a demand that crowds out what they asked", flat)
+        self.assertIn("Answer what they asked in plain language", flat)
+        self.assertIn("one short, relevant question", flat)
 
     def test_the_prompt_lets_jurisdiction_be_worked_out_from_an_unambiguous_town(self):
         # Regression for a live bug (2026-11-03): told "I'm in Manchester", the model still asked
@@ -260,7 +260,7 @@ class IntakeWiringTests(unittest.TestCase):
         _persona, _cleaned, _tools, addendum = srv.process_persona("[intake] hello")
         flat = addendum.replace("\n", " ")
         self.assertIn("it never means outside the UK", flat)
-        self.assertIn("Ask once when relevant.", flat)
+        self.assertIn("Ask within the first two continuing replies.", flat)
         self.assertIn("only if they've plainly said it's outside the UK", flat)
         self.assertIn("A nationality or an adjective", flat)
 
@@ -324,9 +324,9 @@ class IntakeWiringTests(unittest.TestCase):
         # ground truth, not just another thing to weigh against its own reading of the chat.
         _persona, _cleaned, _tools, addendum = srv.process_persona("[intake] hello")
         flat = addendum.replace("\n", " ")
-        self.assertIn("Already confirmed by an independent check", flat)
-        self.assertIn("ground truth from a separate, independent check", flat)
-        self.assertIn("Trust it over your own read of the chat history", flat)
+        self.assertIn('"Already confirmed"', flat)
+        self.assertIn("without requesting them again", flat)
+        self.assertIn("client correction takes precedence", flat)
         self.assertIn("isn't a placeholder", flat)
 
     def test_the_prompt_forbids_declaring_ready_while_the_independent_check_has_open_items(self):
@@ -336,7 +336,7 @@ class IntakeWiringTests(unittest.TestCase):
         # going on the rest.
         _persona, _cleaned, _tools, addendum = srv.process_persona("[intake] hello")
         flat = addendum.replace("\n", " ")
-        self.assertIn("Still open per that same independent check", flat)
+        self.assertIn('"Still open"', flat)
         self.assertIn("overrides your own sense of how close the case feels to done", flat)
         self.assertIn("ready for a solicitor to review", flat)
 
