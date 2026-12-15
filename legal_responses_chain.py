@@ -34,6 +34,7 @@ import decisions_research
 import llm_usage
 import routing_overrides
 import model_registry
+from chain_output import JSON_OBJECT_PERSONAS, output_format_args, tool_limit_instruction
 import ai_model_policy
 import model_router
 import tier_routing
@@ -153,7 +154,7 @@ def items_to_chat_messages(input_items: List[dict]) -> List[dict]:
     return messages
 
 
-def _deepseek_completions_events(client, model: str, messages: List[dict], chat_completions_tools: Optional[list]):
+def _deepseek_completions_events(client, model: str, messages: List[dict], chat_completions_tools: Optional[list], *, persona=None):
     """Runs one call on DeepSeek's Chat Completions endpoint and yields synthetic events in the
     same two shapes apply_responses_event already understands (response.output_item.added /
     response.function_call_arguments.delta / response.output_text.delta) -- so the loop in
@@ -168,6 +169,7 @@ def _deepseek_completions_events(client, model: str, messages: List[dict], chat_
     events below already fully reconstruct each call.
     """
     args = {"model": model, "messages": messages, "stream": True, "stream_options": {"include_usage": True}}
+    args.update(output_format_args(persona))
     if chat_completions_tools:
         args["tools"] = chat_completions_tools
         args["tool_choice"] = "auto"
@@ -391,6 +393,7 @@ def run_function_chain_responses(
         _prefill_uk_pleading_authorities,
     )
 
+    structured = persona in JSON_OBJECT_PERSONAS
     available_manifest = to_responses_tools(tools if tools is not None else _context.fun_manifest)
     # Require this tool on the first model call only (see the_server._uk_forced_first_tool).
     _force_first = [force_first_tool if _manifest_has_tool(available_manifest, force_first_tool) else None]
@@ -417,11 +420,12 @@ def run_function_chain_responses(
             client = model_registry.get_client(_current_model, state.openai_client, persona=persona)
             chat_tools = tools if tools is not None else _context.fun_manifest
             llm_usage.current().add_pass()
-            return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools)
+            return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools, persona=persona)
         args = {
             "model": _current_model or _context.model,
             "input": items,
             "stream": True,
+            **output_format_args(persona, responses=True),
         }
         if reasoning_effort and reasoning_effort != "none":
             args["reasoning"] = {"effort": reasoning_effort}
@@ -465,7 +469,9 @@ def run_function_chain_responses(
         _current_model = model
 
         function_call = _first_pending_call(pending_calls)
-        last_response, _xai_reason = _strip_reason_line(last_response.strip())
+        _xai_reason = None
+        if not structured:
+            last_response, _xai_reason = _strip_reason_line(last_response.strip())
 
         if not function_call and last_response:
             preview = last_response[:200].replace("\n", " ")
@@ -502,7 +508,7 @@ def run_function_chain_responses(
                 _tool_summary += f" {_args_desc}"
             broadcast_trace("cognition", "\n".join(_why_lines), session_id, summary=_tool_summary)
 
-        if last_response.strip():
+        if last_response.strip() and (not structured or not function_call):
             full_response = last_response.strip()
 
         if not function_call:
@@ -618,18 +624,10 @@ def run_function_chain_responses(
         try:
             args = {
                 "model": model or _context.model,
+                **output_format_args(persona, responses=True),
                 "input": input_items + [{
                     "role": "system",
-                    "content": (
-                        "[Constraints]\nYou have reached the maximum number of tool calls "
-                        "for this turn. Do NOT call any more tools, and do NOT narrate this "
-                        "limit anywhere in your prose answer. Write the best answer possible "
-                        "from the information already gathered above. If any document, "
-                        "authority, or issue could not be reviewed in time, list it under a "
-                        "final \"## Not Yet Reviewed\" section as a plain bullet list — do not "
-                        "mention tool calls, turn limits, or this constraint anywhere else in "
-                        "the answer."
-                    ),
+                    "content": tool_limit_instruction(persona),
                 }],
             }
             if reasoning_effort and reasoning_effort != "none":
@@ -679,6 +677,7 @@ async def streaming_run_function_chain_responses(
         _prefill_uk_pleading_authorities,
     )
 
+    structured = persona in JSON_OBJECT_PERSONAS
     available_manifest = to_responses_tools(tools if tools is not None else _context.fun_manifest)
     # Require this tool on the first model call only (see the_server._uk_forced_first_tool).
     _force_first = [force_first_tool if _manifest_has_tool(available_manifest, force_first_tool) else None]
@@ -704,11 +703,12 @@ async def streaming_run_function_chain_responses(
             client = model_registry.get_client(_current_model, state.openai_client, persona=persona)
             chat_tools = tools if tools is not None else _context.fun_manifest
             llm_usage.current().add_pass()
-            return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools)
+            return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools, persona=persona)
         args = {
             "model": _current_model or _context.model,
             "input": items,
             "stream": True,
+            **output_format_args(persona, responses=True),
         }
         if reasoning_effort and reasoning_effort != "none":
             args["reasoning"] = {"effort": reasoning_effort}
@@ -747,6 +747,9 @@ async def streaming_run_function_chain_responses(
         async for event in _astream_llm(perform_responses_call, input_items):
             delta_text = apply_responses_event(event, pending_calls)
             if not delta_text:
+                continue
+            if structured:
+                last_response += delta_text
                 continue
             part = delta_text.replace("~", "-")
             if not _xai_first_line_done:
@@ -850,7 +853,7 @@ async def streaming_run_function_chain_responses(
             # preliminary prose already buffered for this pass, including provisional questions.
             yield DRAFT_DISCARD
             full_response = ""
-        elif last_response.strip():
+        elif last_response.strip() and (not structured or not function_call):
             full_response = last_response.strip()
 
         if _verify_step_id and last_response.strip():
@@ -868,6 +871,8 @@ async def streaming_run_function_chain_responses(
                 else None
             )
             if not feedback:
+                if structured and full_response:
+                    yield full_response
                 break
             refine_round += 1
             _vt, _vs = verifier_trace_text(feedback, refine_round)
@@ -988,18 +993,10 @@ async def streaming_run_function_chain_responses(
         try:
             args = {
                 "model": model or _context.model,
+                **output_format_args(persona, responses=True),
                 "input": input_items + [{
                     "role": "system",
-                    "content": (
-                        "[Constraints]\nYou have reached the maximum number of tool calls "
-                        "for this turn. Do NOT call any more tools, and do NOT narrate this "
-                        "limit anywhere in your prose answer. Write the best answer possible "
-                        "from the information already gathered above. If any document, "
-                        "authority, or issue could not be reviewed in time, list it under a "
-                        "final \"## Not Yet Reviewed\" section as a plain bullet list — do not "
-                        "mention tool calls, turn limits, or this constraint anywhere else in "
-                        "the answer."
-                    ),
+                    "content": tool_limit_instruction(persona),
                 }],
             }
             if reasoning_effort and reasoning_effort != "none":
