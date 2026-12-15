@@ -7,6 +7,14 @@ import the_server as server
 
 
 class ClientConversationTests(unittest.TestCase):
+    def test_scoped_answer_uses_reviewed_facts_without_permission_to_propose_writes(self):
+        payload = json.dumps({"task":"answer","latest":{"text":"Could you draft a subject line?"},"acceptedEdits":[]})
+        persona, query, _, instructions = server.process_persona("[intake conversation] "+payload, "UK")
+        messages = server.prepare_chat_messages(SimpleNamespace(prompt=["unrelated"]), query, instructions, persona)
+        self.assertIn("acceptedEdits", messages[0]["content"])
+        self.assertNotIn("relatedTurnIds", messages[0]["content"])
+        self.assertEqual(messages[1]["content"], payload)
+
     def test_plain_turn_uses_just_the_scoped_case_context_and_regional_research(self):
         payload = '{"history":[],"latest":{"text":"hello"}}'
         for site, route in [("UK", "intake"), ("KR", "intake_kr"), ("PH", "intake_ph")]:
