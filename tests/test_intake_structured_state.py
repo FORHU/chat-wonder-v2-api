@@ -98,23 +98,30 @@ class GenerateIntakeSuggestionsTests(unittest.TestCase):
         state = srv.ChatState()
         self.assertEqual(srv._generate_intake_suggestions(state), [])
 
+    def test_delivery_timestamp_offers_a_reply_without_suggesting_another_question(self):
+        state = srv.ChatState()
+        state.prompt = ["The message says repayment depends on another tenant."]
+        state.generated = ["What date and time does that message show?"]
+        state.openai_client = _fake_json_client('{"suggestions":["Where could I check the date if the chat view does not show it?","6 November","I need to check the date"]}')
+        self.assertEqual(srv._build_intake_suggestions_payload(state), {"suggestions": ["I need to check the date"]})
+
     def test_open_question_offers_help_without_suggesting_facts(self):
         state = srv.ChatState()
         state.prompt = ["I have the move-in inventory."]
         state.generated = ["What did the garden look like at handover?"]
-        help_question = "What could I check in the inventory?"
-        state.openai_client = _fake_json_client('{"suggestions":["It was overgrown","What could I check in the inventory?","What could I check in the inventory?"]}')
-        self.assertEqual(srv._generate_intake_suggestions(state), [help_question])
+        reply = "I need to check first"
+        state.openai_client = _fake_json_client('{"suggestions":["It was overgrown","I need to check first","I need to check first"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), [reply])
 
-    def test_returns_at_most_two_distinct_help_questions(self):
+    def test_returns_at_most_two_distinct_replies(self):
         state = srv.ChatState()
         state.prompt = ["my landlord won't fix the boiler"]
         state.generated = ["When did you first report it?"]
-        payload = '{"suggestions": ["Where could I check the date?", "Would an estimate help?", "What if I have no written record?"]}'
+        payload = '{"suggestions": ["I need to check the date", "I only remember roughly when", "Leave this detail open for now"]}'
         state.openai_client = _fake_json_client(payload)
         suggestions = srv._generate_intake_suggestions(state)
         self.assertEqual(len(suggestions), 2)
-        self.assertIn("Where could I check the date?", suggestions)
+        self.assertIn("I need to check the date", suggestions)
 
     def test_factual_choices_must_be_named_together_in_the_question(self):
         state = srv.ChatState()
@@ -123,6 +130,28 @@ class GenerateIntakeSuggestionsTests(unittest.TestCase):
         state.openai_client = _fake_json_client('{"options":["email","by phone"]}')
         self.assertEqual(srv._generate_intake_suggestions(state), ["email", "by phone"])
         state.openai_client = _fake_json_client('{"options":["post","by phone"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), [])
+
+    def test_unanswered_explicit_alternatives_and_duplicate_deferrals(self):
+        state = srv.ChatState()
+        state.prompt = ["My employer contacted me."]
+        state.generated = ["Did they contact you by email or by phone?"]
+        state.openai_client = _fake_json_client('{"options":[],"suggestions":[]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), ["by email", "by phone"])
+        state.generated = ["What date does that message show?"]
+        state.openai_client = _fake_json_client('{"suggestions":["I need to check first","I need to check the date"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), ["I need to check the date"])
+
+    def test_numeric_choices_need_client_support_and_mentioned_items_are_not_a_menu(self):
+        state = srv.ChatState()
+        state.prompt = ["I have the letter."]
+        state.generated = ["Was it 6 November or 9 November?"]
+        state.openai_client = _fake_json_client('{"options":["6 November","9 November"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), [])
+        state.prompt = ["One says 6 November, the other 9 November."]
+        self.assertEqual(srv._generate_intake_suggestions(state), ["6 November", "9 November"])
+        state.generated = ["How did email, phone affect the agreement?"]
+        state.openai_client = _fake_json_client('{"options":["email","phone"]}')
         self.assertEqual(srv._generate_intake_suggestions(state), [])
 
     def test_empty_suggestions_list_is_returned_as_is_not_an_error(self):
@@ -197,15 +226,15 @@ class GenerateIntakeSuggestionsTests(unittest.TestCase):
         state = srv.ChatState()
         state.prompt = ["I have the handover inventory."]
         state.generated = ["A useful next detail is the date it was signed."]
-        state.openai_client = _fake_json_client('{"focus":"the date it was signed","suggestions":["Where could I check the date?"]}')
-        self.assertEqual(srv._generate_intake_suggestions(state), ["Where could I check the date?"])
+        state.openai_client = _fake_json_client('{"focus":"the date it was signed","suggestions":["I need to check the date"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), ["I need to check the date"])
 
     def test_drops_the_interviewer_question_and_a_guessed_amount(self):
         state = srv.ChatState()
         state.prompt = ["My final wages never came."]
         state.generated = ["When were they due?"]
         state.openai_client = _fake_json_client('{"suggestions":["When were they due?","Was it 500?","Could I use a pay period?"]}')
-        self.assertEqual(srv._generate_intake_suggestions(state), ["Could I use a pay period?"])
+        self.assertEqual(srv._generate_intake_suggestions(state), ["I need to check the date"])
 
 
 class BuildIntakeSuggestionsPayloadTests(unittest.TestCase):
@@ -217,9 +246,9 @@ class BuildIntakeSuggestionsPayloadTests(unittest.TestCase):
         state = srv.ChatState()
         state.prompt = ["my landlord won't fix the boiler"]
         state.generated = ["When did you first report it?"]
-        state.openai_client = _fake_json_client('{"suggestions": ["What if I only remember the month?"]}')
+        state.openai_client = _fake_json_client('{"suggestions": ["I only remember roughly when"]}')
         payload = srv._build_intake_suggestions_payload(state)
-        self.assertEqual(payload, {"suggestions": ["What if I only remember the month?"]})
+        self.assertEqual(payload, {"suggestions": ["I only remember roughly when"]})
 
     def test_sends_an_explicit_empty_list_rather_than_none_when_nothing_is_confident(self):
         state = srv.ChatState()
