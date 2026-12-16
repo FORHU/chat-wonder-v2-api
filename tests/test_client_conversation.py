@@ -15,15 +15,15 @@ class ClientConversationTests(unittest.TestCase):
         self.assertNotIn("relatedTurnIds", messages[0]["content"])
         self.assertEqual(messages[1]["content"], payload)
 
-    def test_proposal_and_scoped_rewrite_offer_task_specific_questions_in_client_voice(self):
+    def test_proposal_and_scoped_rewrite_offer_replies_for_the_delivered_message(self):
         for task in ({}, {"task": "answer"}):
             with self.subTest(task=task):
                 payload = json.dumps({**task, "latest": {"text": "Could you draft a photo request?"}})
                 persona, query, _, instructions = server.process_persona("[intake conversation] " + payload, "UK")
                 messages = server.prepare_chat_messages(SimpleNamespace(prompt=[]), query, instructions, persona)
                 prompt = messages[0]["content"]
-                self.assertIn("questions the client could tap", prompt)
-                self.assertIn("shorten the photo request", prompt)
+                self.assertIn("Never suggest a question", prompt)
+                self.assertIn("replyMenu", prompt)
                 self.assertIn("pause or privacy choice", prompt)
                 self.assertIn("Neither a suggestion nor a tap is evidence", prompt)
 
