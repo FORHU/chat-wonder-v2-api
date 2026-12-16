@@ -132,6 +132,16 @@ class GenerateIntakeSuggestionsTests(unittest.TestCase):
         state.openai_client = _fake_json_client('{"options":["post","by phone"]}')
         self.assertEqual(srv._generate_intake_suggestions(state), [])
 
+    def test_unanswered_explicit_alternatives_and_duplicate_deferrals(self):
+        state = srv.ChatState()
+        state.prompt = ["My employer contacted me."]
+        state.generated = ["Did they contact you by email or by phone?"]
+        state.openai_client = _fake_json_client('{"options":[],"suggestions":[]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), ["by email", "by phone"])
+        state.generated = ["What date does that message show?"]
+        state.openai_client = _fake_json_client('{"suggestions":["I need to check first","I need to check the date"]}')
+        self.assertEqual(srv._generate_intake_suggestions(state), ["I need to check the date"])
+
     def test_numeric_choices_need_client_support_and_mentioned_items_are_not_a_menu(self):
         state = srv.ChatState()
         state.prompt = ["I have the letter."]

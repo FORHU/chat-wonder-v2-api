@@ -1712,13 +1712,23 @@ def _generate_intake_suggestions(state) -> list:
             if (grounded and re.search(r"\b(?:or|o)\b|또는|아니면", question, re.I)
                     and re.search(r"(?<!\w)" + separator.join(map(re.escape, options)) + r"(?!\w)", question, re.I)):
                 return options
+        if asking and not options and language in ("en", "tl"):
+            prep, conjunction = (r"by|via|in|on|at|from|through", "or") if language == "en" else (r"sa|gamit ang", "o")
+            noun = r"[\w-]+(?:\s+[\w-]+){0,2}"
+            stated = re.search(rf"\b({prep})\s+({noun})\s+{conjunction}\s+(\1\s+{noun})[?？]$", question, re.I)
+            if stated:
+                source_numbers = set(re.findall(r"\d+(?:[.,]\d+)*", "\n".join(_intake_client_turns(state))))
+                if all(n in source_numbers for n in re.findall(r"\d+(?:[.,]\d+)*", stated[0])):
+                    return [stated[1] + " " + stated[2], stated[3]]
         suggestions = parsed.get("suggestions")
         if not isinstance(suggestions, list):
             return []
         latest = (_intake_client_turns(state) or [""])[-1]
-        safe = list(dict.fromkeys(item for item in suggestions if item in menu and item != latest))[:2]
+        safe = list(dict.fromkeys(item for item in suggestions if item in menu and item != latest))
+        if menu[0] in safe and menu[2] in safe:
+            safe.remove(menu[2])
         if safe or not asking or latest in menu:
-            return safe
+            return safe[:2]
         dates = {"en": r"^(?:what (?:exact |approximate )?(?:date|time|year|month|day)\b|when (?:did|was|were|is|are|will)\b)",
                  "ko": r"언제|몇\s*(?:월|일|년|시)|(?:날짜|시각)(?:와|과|가|를|는|인가|였)",
                  "tl": r"^(?:kailan|anong (?:petsa|oras|taon|buwan|araw)|ano ang (?:petsa|oras|taon|buwan|araw))\b"}
