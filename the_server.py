@@ -512,6 +512,12 @@ class ChatRequest(BaseModel):
     # `{language}`-locale language", with zero-tolerance language-mixing rules in the legal
     # prompts), a bad guess produces a confidently wrong-language answer rather than a small slip.
     reply_language: Optional[str] = None
+    # Language for the structured analysis generated after the answer (decision records and the
+    # reasoning explanation) -- the UI language the caller wants those written in. Distinct from
+    # reply_language, which follows the language the user wrote their message in: an English
+    # prompt on a Korean workspace gets an English reply but, with this set to "ko", Korean
+    # decisions. Absent, those calls fall back to reply_language, then to mirroring the answer.
+    analysis_language: Optional[str] = None
     # The case locale resolved by the Korean Legal Terminal API for the separate audio script.
     audio_overview_language: Optional[AudioOverviewLanguage] = None
     user_history_select: Optional[str] = None
@@ -1663,6 +1669,48 @@ def _build_intake_suggestions_payload(state) -> dict | None:
     return {"suggestions": _generate_intake_suggestions(state)}
 
 
+_ANALYSIS_LANGUAGE_NAMES = {"en": "English", "ko": "Korean", "tl": "Tagalog (Filipino)"}
+
+
+def _analysis_language_name(state) -> str | None:
+    """Name of the language the post-answer analysis (decision records, reasoning explanation)
+    must be written in: the caller's analysis_language, else its reply_language. None when neither
+    is a language we know, which leaves the model mirroring the answer -- the behaviour before
+    analysis_language existed."""
+    for attr in ("analysis_language", "reply_language"):
+        code = (getattr(state, attr, None) or "").strip().lower().split("-")[0]
+        if code == "fil":
+            code = "tl"
+        if code in _ANALYSIS_LANGUAGE_NAMES:
+            return _ANALYSIS_LANGUAGE_NAMES[code]
+    return None
+
+
+def _reasoning_language_directive(state) -> str:
+    language = _analysis_language_name(state)
+    if not language:
+        return ""
+    return (
+        f"\n\nOUTPUT LANGUAGE: write `reasoning`, every `why_cited` and every `why` in {language}, even "
+        "if the answer or the user's question is in another language. Keep the JSON keys, and keep each "
+        "`title` and `recommendation` exactly as it appears above, unchanged."
+    )
+
+
+def _decision_language_directive(state) -> str:
+    language = _analysis_language_name(state)
+    if not language:
+        return ""
+    return (
+        f"\n\nOUTPUT LANGUAGE: write `conclusion`, `weighting`, every `alternatives[].position` and "
+        f"`alternatives[].whyRejected`, and every `wouldChangeIf` item in {language}, even if the answer or the "
+        "user's question is in another language. Keep the JSON keys, the `confidence` value, `rule` titles and "
+        "urls, `doc` handles and `pinpoint` unchanged. `anchor` must stay a verbatim copy of the answer sentence "
+        "in the answer's own language, and every `quote` must stay verbatim in its source language -- never "
+        "translate either."
+    )
+
+
 def _generate_reasoning_explanation(user_input: str, legal_response: str, search_results: list, tool_log: list, state) -> dict | None:
     """Third lightweight LLM call: a plain-language 'why this answer' explanation for
     the ilovelawyer chat UI. Distinct from the glass-box SCL trace (raw R-CCAM phase
@@ -1719,6 +1767,7 @@ def _generate_reasoning_explanation(user_input: str, legal_response: str, search
             "reason THIS step matters for this user's specific situation, e.g. a deadline, a "
             "procedural requirement, or risk it avoids)}, one per concrete next step or recommended "
             "action the answer gives. Empty array if the answer gives none."
+            f"{_reasoning_language_directive(state)}"
         )
         t0 = time.time()
         completion = tier_routing.text_completion(
@@ -1799,6 +1848,7 @@ def _generate_decision_records(user_input: str, legal_response: str, search_resu
             f"Case exhibits attached ([handle] name) — write the handle, e.g. \"F1\", as `doc`:\n{manifest_lines}\n\n"
             f"{sources_block}"
             f"{legal_decisions.DECISION_RECORDS_SCHEMA_PROMPT}"
+            f"{_decision_language_directive(state)}"
         )
         t0 = time.time()
         completion = tier_routing.text_completion(
@@ -4703,6 +4753,7 @@ def _chat(request: ChatRequest):
     if session_id and session_id in _context.sessions:
         # See the websocket path: prepare_chat_messages reads this off `state`.
         _context.sessions[session_id].reply_language = request.reply_language
+        _context.sessions[session_id].analysis_language = request.analysis_language
         _context.sessions[session_id].jurisdiction = request.jurisdiction
     if persona in ("legal", "legal_uk", "legal_kr") and session_id and session_id in _context.sessions:
         # Plain `def chat` runs in Starlette's threadpool, not the main event loop, so this
@@ -5439,6 +5490,7 @@ async def chat_stream(websocket: WebSocket):
             # through both reason loops would touch far more code than this.
             if session_id and session_id in _context.sessions:
                 _context.sessions[session_id].reply_language = request.reply_language
+                _context.sessions[session_id].analysis_language = request.analysis_language
                 _context.sessions[session_id].jurisdiction = request.jurisdiction
             if persona in ("legal", "legal_uk", "legal_kr"):
                 await sync_active_case_documents(
