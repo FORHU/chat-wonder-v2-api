@@ -205,7 +205,7 @@ class IntakeWiringTests(unittest.TestCase):
         flat = addendum.replace("\n", " ")
         self.assertIn("something has gone wrong and they need help", flat)
         self.assertIn("never a formula you repeat identically every time", flat)
-        self.assertIn("follow that answer with one short, relevant question", flat)
+        self.assertIn("Ask for a detail only when it would help with this request", flat)
 
     def test_the_prompt_forbids_bundling_two_form_fields_into_one_question(self):
         """2026-11-24: live QA caught CW asking "who owes you the money and what it relates
@@ -232,7 +232,7 @@ class IntakeWiringTests(unittest.TestCase):
         # intake should still softly carry it toward what's still needed, just never instead of
         # answering, and never as a demand that crowds out the answer.
         self.assertIn("Answer what they asked in plain language", flat)
-        self.assertIn("one short, relevant question", flat)
+        self.assertIn("Questions needed solely for matching belong in a requested lawyer search", flat)
 
     def test_the_prompt_lets_jurisdiction_be_worked_out_from_an_unambiguous_town(self):
         # Regression for a live bug (2026-11-03): told "I'm in Manchester", the model still asked
