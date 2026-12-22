@@ -32,6 +32,7 @@ import model_registry
 import model_router
 import routing_overrides
 import tier_routing
+import trace_locale
 from kr_intake_guidance import intake_guidance
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Query, Header
 from starlette.websockets import WebSocketState
@@ -306,12 +307,8 @@ _trace_queues: set = set()
 _app_event_loop = None  # captured at startup so worker threads can schedule on the main loop
 _metric_counters: dict = {}
 
-def broadcast_trace(event_type: str, text: str, session_id: str = None, summary: str = None):
-    # Resolved here, not in a ContextVar: this runs from worker threads too, and the session
-    # object already carries every other per-turn field (one turn at a time per session).
-    _state = _context.sessions.get(session_id) if session_id else None
-    turn_id = getattr(_state, "trace_turn_id", None)
-    data = json.dumps({"type": event_type, "text": text.strip(), "summary": summary.strip() if summary else None, "session_id": session_id, "turn_id": turn_id, "ts": time.time()})
+def _put_trace_payload(data: str):
+    """Fans one finished trace payload out to every /trace-stream subscriber, from any thread."""
     def _put_all():
         for q in list(_trace_queues):
             try:
@@ -322,6 +319,42 @@ def broadcast_trace(event_type: str, text: str, session_id: str = None, summary:
         _app_event_loop.call_soon_threadsafe(_put_all)
     else:
         _put_all()
+
+
+# Translates the customer-facing summaries of a non-English session (the AI Reasoning pane follows
+# the reader's UI language, sent as analysis_language) -- see trace_locale.py.
+_trace_localizer = trace_locale.TraceLocalizer(
+    trace_locale.make_openai_translator(lambda: _context.model),
+    _put_trace_payload,
+)
+
+
+def broadcast_trace(event_type: str, text: str, session_id: str = None, summary: str = None):
+    # Resolved here, not in a ContextVar: this runs from worker threads too, and the session
+    # object already carries every other per-turn field (one turn at a time per session).
+    _state = _context.sessions.get(session_id) if session_id else None
+    turn_id = getattr(_state, "trace_turn_id", None)
+    event = {"type": event_type, "text": text.strip(), "summary": summary.strip() if summary else None, "session_id": session_id, "turn_id": turn_id, "ts": time.time()}
+    language = trace_locale.language_code(_state) if _state is not None else None
+    if language:
+        # Every event of the session goes through the localizer, translated or not, so the
+        # stream keeps the order the steps happened in.
+        _trace_localizer.submit(session_id, event, language, getattr(_state, "openai_client", None))
+        return
+    _put_trace_payload(json.dumps(event))
+
+
+def flush_trace_locale(session_id: Optional[str], timeout: Optional[float] = None) -> None:
+    """Called by a turn's handler before its final frame: ilovelawyer-api stops listening a moment
+    after the turn ends, so the last translated steps must be out by then. Bounded, never raises."""
+    if not session_id:
+        return
+    try:
+        if not _trace_localizer.flush(session_id, trace_locale.FLUSH_TIMEOUT_S if timeout is None else timeout):
+            logging.warning("trace_locale: flush timed out with %d event(s) still queued session=%s",
+                            _trace_localizer.pending(session_id), session_id)
+    except Exception as e:
+        logging.warning("trace_locale: flush failed session=%s: %s", session_id, e)
 
 
 def broadcast_model_decision(persona: str, decision_kind: str, from_model: str, to_model: str,
@@ -5148,6 +5181,7 @@ def _chat(request: ChatRequest):
             args_parsed = json.loads(fc.get("arguments", "{}"))
         except Exception:
             args_parsed = {}
+        flush_trace_locale(session_id)
         logging.info("/chat [hitl:%s] %.2fs session=%s", fc["name"], time.time() - _t_start, session_id)
         return {
             "usage": llm_usage.current().to_dict(),
@@ -5194,6 +5228,8 @@ def _chat(request: ChatRequest):
             user_input, final_text, state.last_search_legal_results, state.last_turn_tool_log, state,
         )
 
+    # Before `usage` is read: the translated reasoning-pane steps are billed to this turn too.
+    flush_trace_locale(session_id)
     logging.info("/chat [%s] %.2fs session=%s", persona, time.time() - _t_start, session_id)
     return {
         "usage": llm_usage.current().to_dict(),
@@ -5532,6 +5568,7 @@ async def chat_stream(websocket: WebSocket):
                     if _legal_mode or _is_intake_resume:
                         await websocket.send_text(final_text)
                     state.generated.append(final_text)
+                await asyncio.to_thread(flush_trace_locale, session_id)
                 await _send_usage(websocket, session_id)
                 await websocket.send_text(_context.__END__)
                 continue
@@ -5894,6 +5931,9 @@ async def chat_stream(websocket: WebSocket):
                 # closes the socket at __END__, which also stops the extras, so the final frame
                 # before [DONE] would never reach it and its call would go unmeasured. The
                 # final frame still carries the whole turn, extras included, and supersedes this one.
+                # A short wait for the translated reasoning-pane steps first: those callers stop
+                # collecting the trace at __END__ too. The full wait is before [DONE] below.
+                await asyncio.to_thread(flush_trace_locale, session_id, 2.0)
                 await _send_usage(websocket, session_id)
                 await websocket.send_text(_context.__END__)
                 end_sent = True
@@ -6023,6 +6063,9 @@ async def chat_stream(websocket: WebSocket):
                                 await websocket.send_text(f"[MINDMAP_DATA]{json.dumps(mind_map)}")
                         except Exception as map_err:
                             logging.warning("/chat-stream [%s] mind map not delivered: %s", persona, map_err)
+                # Before usage and [DONE]: ilovelawyer-api stops collecting the trace right after the
+                # turn, so the last translated reasoning-pane steps must already be out.
+                await asyncio.to_thread(flush_trace_locale, session_id)
                 await _send_usage(websocket, session_id)
                 await websocket.send_text("[DONE]")
 

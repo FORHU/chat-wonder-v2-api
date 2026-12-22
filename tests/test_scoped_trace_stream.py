@@ -149,5 +149,70 @@ class ScopedStreamEndpointTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 401)
 
 
+class LocalizedTraceTests(unittest.TestCase):
+    """The AI Reasoning pane follows the reader's UI language (analysis_language): a Korean
+    session's customer summaries arrive translated, in order; an English one is untouched."""
+
+    def setUp(self):
+        self.calls = []
+
+        def translate(texts, language_name, client):
+            self.calls.append((list(texts), language_name))
+            return [f"KO:{t}" for t in texts]
+
+        self.localizer = srv.trace_locale.TraceLocalizer(translate, srv._put_trace_payload)
+        self.patch = patch.object(srv, "_trace_localizer", self.localizer)
+        self.patch.start()
+        self.q = asyncio.Queue(maxsize=50)
+        srv._trace_queues.add(self.q)
+
+    def tearDown(self):
+        self.patch.stop()
+        srv._trace_queues.discard(self.q)
+        for sid in ("sess-ko", "sess-en"):
+            srv._context.sessions.pop(sid, None)
+
+    def _session(self, sid, analysis, reply=None):
+        state = srv.ChatState()
+        state.analysis_language = analysis
+        state.reply_language = reply
+        state.trace_turn_id = "turn-1"
+        srv._context.sessions[sid] = state
+        return state
+
+    def _drain(self):
+        out = []
+        while not self.q.empty():
+            out.append(json.loads(self.q.get_nowait()))
+        return out
+
+    def test_a_korean_ui_gets_translated_steps_in_order(self):
+        self._session("sess-ko", "ko", "en")
+        srv.broadcast_trace("request", "raw input", "sess-ko", summary="A new question was received.")
+        srv.broadcast_trace("metric", "counter", "sess-ko")
+        srv.broadcast_trace("action", "Executing `search_korean_law`...", "sess-ko",
+                            summary="The AI is now running 'search_korean_law' to retrieve the information it needs.")
+        srv.flush_trace_locale("sess-ko")
+        events = self._drain()
+        self.assertEqual([e["type"] for e in events], ["request", "metric", "action"])
+        self.assertEqual(events[0]["summary"], "KO:A new question was received.")
+        self.assertEqual(events[2]["summary_en"], "The AI is now running 'search_korean_law' to retrieve the information it needs.")
+        self.assertEqual(events[2]["turn_id"], "turn-1")
+        self.assertEqual({c[1] for c in self.calls}, {"Korean"})
+        scoped = json.loads(srv._user_trace_event(json.dumps(events[2]), "sess-ko"))
+        self.assertEqual(scoped["summary"], "KO:The AI is now running 'search_korean_law' to retrieve the information it needs.")
+        self.assertNotIn("summary_en", scoped)
+
+    def test_an_english_ui_is_sent_at_once_and_never_translated(self):
+        self._session("sess-en", "en", "ko")
+        srv.broadcast_trace("action", "x", "sess-en", summary="Running x.")
+        self.assertEqual(self._drain()[0]["summary"], "Running x.")
+        self.assertEqual(self.calls, [])
+
+    def test_flush_is_harmless_with_nothing_queued_or_no_session(self):
+        srv.flush_trace_locale(None)
+        srv.flush_trace_locale("never-seen")
+
+
 if __name__ == "__main__":
     unittest.main()
