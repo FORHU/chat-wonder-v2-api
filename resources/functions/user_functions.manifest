@@ -148,6 +148,31 @@
     "type": "function",
     "persona": "legal",
     "function": {
+      "name": "analyze_case_video",
+      "description": "Take a closer look at a case video the user has uploaded, to answer a follow-up question about what it shows. The video's stored analysis is already in its document text (get_case_document); call this only when that text doesn't answer the question (a detail, a specific moment). It looks again at the one or two parts of the video the question is about and answers with [hh:mm:ss] times in the full video. If the video has no picture analysis (only a transcript), or it is still being prepared, the result says so: answer from the transcript then. Never identify people in the video.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "case_document_id": {
+            "type": "string",
+            "description": "The video's handle from the CASE FILE list, e.g. F3"
+          },
+          "question": {
+            "type": "string",
+            "description": "What to look for, in plain words, with any time the user mentioned (e.g. 'what does the driver do at 4:10?')."
+          }
+        },
+        "required": [
+          "case_document_id",
+          "question"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "persona": "legal",
+    "function": {
       "name": "get_legal_recommendation",
       "description": "Get legal information and recommendations for a Philippine legal question. Use when user asks about laws, rights, penalties, or legal procedures.",
       "parameters": {

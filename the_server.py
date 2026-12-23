@@ -44,6 +44,7 @@ from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 
 import s3_storage
+import video_analysis
 from juris_mcp.client import get_client as get_juris_mcp_client
 from uk_legal_mcp.client import get_client as get_uk_legal_mcp_client
 from uk_legal_mcp import urls as uk_urls
@@ -648,6 +649,41 @@ class DescribeImageRequest(BaseModel):
     filename: Optional[str] = None
     session_id: Optional[str] = None
 
+class VideoSegmentMedia(BaseModel):
+    """Where one part's frames and sound come from: ilovelawyer-api's media route, as presigned links."""
+    case_document_id: str
+    segment_index: int
+    start_sec: float
+    end_sec: float
+    frame_count: int = 0
+    fps: float = 2
+    has_audio: bool = False
+
+class AnalyzeVideoSegmentRequest(BaseModel):
+    media: VideoSegmentMedia
+    index: int
+    start_sec: float
+    end_sec: float
+    filename: Optional[str] = None
+    question: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    session_id: Optional[str] = None
+
+class VideoTimeline(BaseModel):
+    index: int
+    start_sec: float
+    end_sec: float
+    timeline: str = ""
+
+class FinalVideoAnalysisRequest(BaseModel):
+    timelines: List[VideoTimeline]
+    transcript: str = ""
+    case_context: str = ""
+    segments_media: List[VideoSegmentMedia] = []
+    filename: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    session_id: Optional[str] = None
+
 class ExtractEvidenceFactsRequest(BaseModel):
     image_url: str
     filename: Optional[str] = None
@@ -685,6 +721,24 @@ class CosmeticMatchRequest(BaseModel):
 # Startup
 # ---------------------------------------------------------------------------
 
+_video_model_reachable: Optional[bool] = None
+
+
+def _probe_video_model():
+    """Whether this API key can reach gpt-6.3-astra, which video analysis always uses. Not
+    reachable is a config problem (key, project or model access): logged as an error, and shown
+    on /version."""
+    global _video_model_reachable
+    if not _context.openai_api_key:
+        return
+    try:
+        OpenAI(api_key=_context.openai_api_key).models.retrieve(video_analysis.VIDEO_MODEL)
+        _video_model_reachable = True
+    except Exception as e:
+        _video_model_reachable = False
+        logging.error("Video analysis: %s is not reachable with this API key: %s", video_analysis.VIDEO_MODEL, e)
+
+
 @app.on_event("startup")
 async def startup_event():
     global _app_event_loop
@@ -695,6 +749,7 @@ async def startup_event():
             logging.warning("%s requests DeepSeek; tenant and audience approval required", key)
     load_sessions_from_disk()
     Thread(target=cleanup_sessions, daemon=True).start()
+    Thread(target=_probe_video_model, daemon=True).start()
     _load_user_functions(overwrite_globals=True)
     logging.info("Startup complete (legal source: juris.ph MCP at %s)", _context.juris_mcp_url)
 
@@ -956,6 +1011,7 @@ def process_persona(user_input: str, jurisdiction: str = None):
             "uk_legal_mcp_list_resources",
             "uk_legal_mcp_read_resource",
             "get_case_document",
+            "analyze_case_video",
             "generate_legal_document_uk",
             "draft_pleading_uk",
         ]
@@ -975,6 +1031,7 @@ def process_persona(user_input: str, jurisdiction: str = None):
             "get_case",
             "get_republic_act",
             "get_case_document",
+            "analyze_case_video",
             "get_legal_recommendation",
             "analyze_document",
             "generate_legal_document",
@@ -2932,7 +2989,7 @@ def execute_function_call(function_call: dict, session_id: str = None):
                 func_args["uk_jurisdiction"] = _verified_uk_jurisdiction(session_id, func_args.get("uk_jurisdiction"), location_correction)
                 if func_args["uk_jurisdiction"] is None:
                     func_args.pop("uk_jurisdiction")
-        if func_name == "get_case_document" and session_id:
+        if func_name in ("get_case_document", "analyze_case_video") and session_id:
             _cd_state = _context.sessions.get(session_id)
             # The model is only ever shown a handle (F1, ...), never the real id — see
             # _build_case_document_injection. Resolve it back to the real id before anything
@@ -2954,7 +3011,7 @@ def execute_function_call(function_call: dict, session_id: str = None):
             # function's docstring) the cut falls on the least relevant chunks instead of
             # whichever happen to sit last by chunkIndex.
             _cd_query = getattr(_cd_state, "current_query", "") if _cd_state is not None else ""
-            if _cd_query:
+            if _cd_query and func_name == "get_case_document":
                 func_args["query"] = _cd_query
         _cached_case_document = None
         if func_name == "get_case_document" and session_id:
@@ -4861,6 +4918,9 @@ async def get_version():
             "entropy_models": list(model_registry.logprob_capable_prefixes()),
             "verification_personas": ["legal", "legal_uk", "legal_kr"],
         },
+        # Video analysis always runs on this model; `reachable` is the startup probe's finding
+        # (None until it has run, False is a config problem to fix: see _probe_video_model).
+        "video_analysis": {"model": video_analysis.VIDEO_MODEL, "reachable": _video_model_reachable},
     }
 
 
@@ -6639,6 +6699,63 @@ async def describe_image(request: DescribeImageRequest):
         "description": description or None,
         "usage": llm_usage.current().to_dict(),
     }
+
+
+@app.post("/api/legal/analyze-video-segment")
+async def analyze_video_segment(request: AnalyzeVideoSegmentRequest):
+    """A factual timeline of one part of a case video (or an answer to `question` about it), by
+    gpt-6.3-astra reading the part's frames and sound through video_read in client mode. Called by
+    ilovelawyer-api's video-analysis worker, once per part. Always 200: {status: ok | retry_later |
+    permanent_failure, timeline, retry_after_s, error, model, usage, uncharged_usage?}. See
+    video_analysis.py."""
+    session_id = request.session_id
+    broadcast_trace("request", f"Video part {request.index + 1} — file: {request.filename or 'video'}", session_id,
+        summary=f"Looking at part {request.index + 1} of the video '{request.filename or 'video'}'.")
+    media = request.media.model_dump()
+
+    def work():
+        if not _context.openai_api_key:
+            return {"status": "permanent_failure", "error": "OPENAI_API_KEY is not set", "model": video_analysis.VIDEO_MODEL,
+                    "usage": llm_usage.TurnUsage().to_dict()}
+        client = make_openai_client(api_key=_context.openai_api_key)
+        return video_analysis.respond(
+            lambda charged, uncharged: video_analysis.analyze_segment(
+                client, media, request.index, request.start_sec, request.end_sec, request.filename or "",
+                request.question, charged=charged, uncharged=uncharged),
+            "timeline", lambda: client)
+
+    out = await asyncio.to_thread(video_analysis.run_once, request.idempotency_key, work)
+    broadcast_trace("cognition", f"Video part {request.index + 1}: {out.get('status')}", session_id,
+        summary=f"Part {request.index + 1} of the video: {out.get('status')}.")
+    return out
+
+
+@app.post("/api/legal/final-video-analysis")
+async def final_video_analysis(request: FinalVideoAnalysisRequest):
+    """One analysis of a whole case video from every part's timeline, the transcript and the case,
+    with a second look at each key moment and a timestamp check. Called by ilovelawyer-api's worker
+    once every part is done. Same answer shape as analyze-video-segment, with `analysis`."""
+    session_id = request.session_id
+    broadcast_trace("request", f"Final video analysis — file: {request.filename or 'video'}", session_id,
+        summary=f"Writing the analysis of the whole video '{request.filename or 'video'}'.")
+    timelines = [t.model_dump() for t in request.timelines]
+    media = [m.model_dump() for m in request.segments_media]
+
+    def work():
+        if not _context.openai_api_key:
+            return {"status": "permanent_failure", "error": "OPENAI_API_KEY is not set", "model": video_analysis.VIDEO_MODEL,
+                    "usage": llm_usage.TurnUsage().to_dict()}
+        client = make_openai_client(api_key=_context.openai_api_key)
+        return video_analysis.respond(
+            lambda charged, uncharged: video_analysis.final_analysis(
+                client, timelines, request.transcript, request.case_context, media, request.filename or "",
+                charged=charged, uncharged=uncharged),
+            "analysis", lambda: client)
+
+    out = await asyncio.to_thread(video_analysis.run_once, request.idempotency_key, work)
+    broadcast_trace("cognition", f"Final video analysis: {out.get('status')}", session_id,
+        summary=f"The whole-video analysis: {out.get('status')}.")
+    return out
 
 
 @app.post("/api/legal/extract-evidence-facts")
