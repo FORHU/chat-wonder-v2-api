@@ -92,8 +92,9 @@ class Span:
     why: str = ""
     ref: Optional[str] = None
     #: Short machine code for `why` ("quoted" | "sourced" | "unsourced" | "citation"), so a client
-    #: can show its own localized hover text. Only the Korean path sets it today; left out of the
-    #: dict when unset so PH/UK payloads are byte-for-byte what they were.
+    #: can show its own localized hover text; with it, `why` is just the source's title (or "").
+    #: Only the Korean path sets it today; left out of the dict when unset so PH/UK payloads are
+    #: byte-for-byte what they were.
     why_code: Optional[str] = None
 
     def to_dict(self) -> dict:
@@ -1024,8 +1025,7 @@ def korean_provenance_spans(
         hit = _verbatim_source_index(sentence, norm_sources, normalized=True)
         if hit >= 0:
             spans_by_index[idx] = Span(quote=sentence, tier="QUOTED", source="provenance",
-                                       why=sources[hit].title or "near-verbatim match of an available source",
-                                       why_code="quoted")
+                                       why=sources[hit].title, why_code="quoted")
         else:
             to_label.append(idx)
     to_label = to_label[:KR_LABEL_MAX_SENTENCES]
@@ -1048,8 +1048,7 @@ def korean_provenance_spans(
             src = sources[shown[src_no - 1]] if src_no else None
             if label == "SOURCED":
                 spans_by_index[idx] = Span(quote=sentences[idx], tier="SOURCED", source="provenance",
-                                           why=(src.title if src and src.title else "supported by an available source"),
-                                           why_code="sourced")
+                                           why=(src.title if src else ""), why_code="sourced")
             else:
                 spans_by_index[idx] = Span(quote=sentences[idx], tier="UNSOURCED", source="provenance",
                                            why="no available source supports this sentence",
