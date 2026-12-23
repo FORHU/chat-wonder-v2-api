@@ -1,6 +1,7 @@
-Korean Law MCP results for the KR tests in tests/test_confidence.py.
+Korean Law MCP answers for the legal_kr tests in tests/test_confidence.py.
 
-These follow the plain-text layout of the live samples in tests/test_korean_law_labels.py
-(field labels, article headings, case-number lines). They were NOT captured live: the
-Korean Law MCP was not reachable from the machine that wrote them. Replace them with a real
-`get_law_text` / `get_decision_text` capture during calibration on dev.
+Copied from ilovelawyer-api's test/fixtures/kr-law, which were captured from the live
+Korean Law MCP (https://mcp.gomdori.app/law):
+- law_articles_labor_standards.txt: get_batch_articles for 근로기준법 (batch-articles.txt there),
+  the same article text get_law_text returns, 제23조 included
+- get_decision_text_2026da202771.txt: get_decision_text for 대법원 2026다202771 (decision-text.txt there)

@@ -646,12 +646,14 @@ def _kr_fixture(name):
         return f.read()
 
 
-_KR_LAW = _kr_fixture("get_law_text_labor_standards_art23.txt")
-_KR_CASE = _kr_fixture("get_decision_text_2023du54914.txt")
+_KR_LAW = _kr_fixture("law_articles_labor_standards.txt")
+_KR_CASE = _kr_fixture("get_decision_text_2026da202771.txt")
+_KR_LAW_TITLE = "근로기준법 제23조 해고 등의 제한"
+_KR_CASE_TITLE = "손해배상(기) (2026다202771)"
 
 _KR_ANSWER = (
     "「근로기준법」 제23조제1항은 사용자는 근로자에게 정당한 이유 없이 해고, 휴직, 정직, 전직, 감봉, 그 밖의 징벌을 하지 못한다고 정합니다. "
-    "대법원 2023두54914, 2026. 1. 29. 선고 판결은 해고의 정당성을 여러 사정을 종합하여 판단한다고 보았습니다. "
+    "대법원 2026다202771, 2026. 8. 13. 선고 판결은 가집행선고 없이 지급한 돈은 임의 변제로 본다고 판단했습니다. "
     "따라서 귀하는 노동위원회에 구제신청을 고려해 보실 수 있습니다."
 )
 
@@ -675,10 +677,10 @@ class KoreanSentenceSplitTests(unittest.TestCase):
         ])
 
     def test_dates_and_case_numbers_stay_whole(self):
-        text = "대법원 2023두54914, 2026. 1. 29. 선고 판결이 있습니다. 이 판결은 중요합니다."
+        text = "대법원 1965. 8. 31. 선고 65다1311, 1312 판결이 있습니다. 이 판결은 1965.8.31.에 나왔습니다."
         self.assertEqual(confidence.korean_sentences(text), [
-            "대법원 2023두54914, 2026. 1. 29. 선고 판결이 있습니다.",
-            "이 판결은 중요합니다.",
+            "대법원 1965. 8. 31. 선고 65다1311, 1312 판결이 있습니다.",
+            "이 판결은 1965.8.31.에 나왔습니다.",
         ])
 
     def test_provision_numbers_do_not_end_a_sentence(self):
@@ -701,14 +703,14 @@ class KoreanVerbatimTests(unittest.TestCase):
         answer = (
             "「근로기준법」 제23조제1항은 “사용자는 근로자에게 정당한 이유 없이 해고, 휴직, 정직, 전직, 감봉, "
             "그 밖의 징벌(懲罰)(이하 \"부당해고등\"이라 한다)을 하지 못한다”라고 규정합니다.\n"
-            "## 「근로기준법」 제23조 제1항에서 정한 해고의 정당한 이유의 의미와 판단 기준"
+            "> 민사소송법 제215조 제2항에서 원상회복의 대상으로 규정하고 있는 ‘가집행의 선고에 따라 지급한 물건’이라 함은 가집행의 결과로서 피고가 원고에게 이행한 물건만을 의미한다."
         )
-        sources = [confidence.KrSource("근로기준법 제23조 해고 등의 제한", _KR_LAW, "statute"),
-                   confidence.KrSource("부당해고구제재심판정취소 (2023두54914)", _KR_CASE, "decision")]
+        sources = [confidence.KrSource(_KR_LAW_TITLE, _KR_LAW, "statute"),
+                   confidence.KrSource(_KR_CASE_TITLE, _KR_CASE, "decision")]
         spans = confidence.korean_provenance_spans(answer, sources, _fake_labeller([], calls))
         self.assertEqual([s.tier for s in spans], ["QUOTED", "QUOTED"])
-        self.assertEqual(spans[0].why, "근로기준법 제23조 해고 등의 제한")
-        self.assertEqual(spans[1].why, "부당해고구제재심판정취소 (2023두54914)")
+        self.assertEqual(spans[0].why, _KR_LAW_TITLE)
+        self.assertEqual(spans[1].why, _KR_CASE_TITLE)
         self.assertEqual(spans[0].why_code, "quoted")
         self.assertEqual(calls, [])
 
@@ -725,8 +727,8 @@ class KoreanVerbatimTests(unittest.TestCase):
 
 class KoreanLabellingTests(unittest.TestCase):
     def _sources(self):
-        return [confidence.KrSource("근로기준법 제23조 해고 등의 제한", _KR_LAW, "statute"),
-                confidence.KrSource("부당해고구제재심판정취소 (2023두54914)", _KR_CASE, "decision")]
+        return [confidence.KrSource(_KR_LAW_TITLE, _KR_LAW, "statute"),
+                confidence.KrSource(_KR_CASE_TITLE, _KR_CASE, "decision")]
 
     def test_model_labels_map_to_the_right_sentences(self):
         calls = []
@@ -738,7 +740,7 @@ class KoreanLabellingTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)  # one call per turn
         self.assertEqual([s.tier for s in spans], ["SOURCED", "SOURCED", "UNSOURCED"])
         self.assertTrue(spans[0].quote.startswith("「근로기준법」 제23조제1항은"))
-        self.assertEqual(spans[1].why, "부당해고구제재심판정취소 (2023두54914)")
+        self.assertEqual(spans[1].why, _KR_CASE_TITLE)
         self.assertEqual([s.why_code for s in spans], ["sourced", "sourced", "unsourced"])
         # Every quote is a verbatim slice of the answer, so it still matches in the app.
         for s in spans:
@@ -778,21 +780,21 @@ class KoreanCitationSpanTests(unittest.TestCase):
     def test_citations_by_name_get_stable_kr_keys(self):
         cites = confidence.find_kr_citations(_KR_ANSWER + " 민법 제750조와 서울고등법원 2019나2034567 판결.")
         self.assertEqual([c.key for c in cites], [
-            "kr:law:근로기준법:제23조", "kr:case:2023두54914", "kr:law:민법:제750조", "kr:case:2019나2034567",
+            "kr:law:근로기준법:제23조", "kr:case:2026다202771", "kr:law:민법:제750조", "kr:case:2019나2034567",
         ])
         self.assertEqual(cites[0].label, "「근로기준법」 제23조제1항")
-        self.assertEqual(cites[1].label, "대법원 2023두54914")
+        self.assertEqual(cites[1].label, "대법원 2026다202771")
 
     def test_dates_and_counts_are_not_case_numbers(self):
         self.assertEqual(confidence.find_kr_citations("2023년3월부터 3개월 동안 10일마다"), [])
 
     def test_only_retrieved_authorities_become_citation_spans(self):
-        pool = [{"title": "근로기준법 제23조 해고 등의 제한", "text": _KR_LAW},
-                {"title": "부당해고구제재심판정취소 (2023두54914)", "text": _KR_CASE}]
+        pool = [{"title": _KR_LAW_TITLE, "text": _KR_LAW},
+                {"title": _KR_CASE_TITLE, "text": _KR_CASE}]
         spans = confidence.kr_citation_spans(_KR_ANSWER + " 민법 제750조도 참고하십시오.", pool)
         self.assertEqual([(s.ref, s.tier, s.source) for s in spans], [
             ("kr:law:근로기준법:제23조", "QUOTED", "citation"),
-            ("kr:case:2023두54914", "QUOTED", "citation"),
+            ("kr:case:2026다202771", "QUOTED", "citation"),
         ])  # 민법 제750조 was never retrieved: no span
 
     def test_citation_text_stays_in_the_sentence_quote(self):
@@ -804,8 +806,8 @@ class KoreanCitationSpanTests(unittest.TestCase):
 class KoreanPayloadTests(unittest.TestCase):
     def _state(self, labels):
         st = SimpleNamespace(
-            last_search_legal_results=[{"title": "근로기준법 제23조 해고 등의 제한", "text": _KR_LAW},
-                                       {"title": "부당해고구제재심판정취소 (2023두54914)", "text": _KR_CASE}],
+            last_search_legal_results=[{"title": _KR_LAW_TITLE, "text": _KR_LAW},
+                                       {"title": _KR_CASE_TITLE, "text": _KR_CASE}],
             case_documents=None, prompt=[], openai_client=object())
         return st
 
