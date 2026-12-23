@@ -480,6 +480,101 @@ def get_republic_act(
         }
 
 
+def analyze_case_video(case_document_id: str, question: str) -> dict:
+    """A closer look at a case video for a follow-up question (video analysis plan). The video's
+    stored analysis is already in its document text (get_case_document); this reads the stored
+    timelines of its parts from ilovelawyer-api, picks the one or two parts the question is about,
+    and has gpt-6.3-astra look at those parts' frames again with the question. Frames come from
+    ilovelawyer-api as presigned links, as everywhere else. A KR video, or one not analyzed yet,
+    has no parts: the answer then says only the transcript is available."""
+    import concurrent.futures
+    import contextvars
+    import video_analysis
+
+    if not case_document_id or not question:
+        return {"success": False, "error": "Provide case_document_id and question"}
+    base = (os.getenv("ILOVELAWYER_API_BASE") or "").rstrip("/")
+    api_key = os.getenv("CHAT_WONDER_API_KEY", "")
+    if not base or not api_key:
+        _logger.error("analyze_case_video id=%s missing_config", case_document_id)
+        return {"success": False, "error": "missing_config",
+                "message": "ILOVELAWYER_API_BASE or CHAT_WONDER_API_KEY is not set in user_functions.env"}
+
+    url = f"{base}/api/v1/case-document/{urllib.parse.quote(str(case_document_id))}/video-segments"
+    try:
+        data = _http_get_json(url, {"x-api-key": api_key})
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {"success": False, "error": "not_found", "message": "Case document not found."}
+        if e.code == 400:
+            return {"success": False, "error": "not_a_video", "message": "This case document is not a video."}
+        _logger.error("analyze_case_video id=%s http_%s", case_document_id, e.code)
+        return {"success": False, "error": f"http_{e.code}", "message": f"analyze_case_video failed: {e}"}
+    except Exception as e:
+        _logger.error("analyze_case_video id=%s failed error=%s", case_document_id, e)
+        return {"success": False, "error": str(e), "message": f"analyze_case_video failed: {e}"}
+
+    parts = [s for s in (data.get("segments") or []) if s.get("timeline")]
+    analysis_ready = bool(data.get("analysisReady"))
+    if not parts:
+        if data.get("status") in (None, "DEAD_LETTER"):
+            message = ("Only this video's transcript is available; there is no picture analysis of it. "
+                       "Answer from the transcript in the document text.")
+        else:
+            message = ("This video's picture analysis is still being prepared; no part of it is finished "
+                       "yet. Answer from the transcript in the document text, and say the analysis is coming.")
+        return {"success": True, "id": case_document_id, "analysis_ready": False, "parts": [], "message": message}
+
+    timelines = [{"index": s["index"], "start_sec": s["startSec"], "end_sec": s["endSec"], "timeline": s["timeline"]} for s in parts]
+    picked = video_analysis.pick_segments(timelines, question)
+    by_index = {s["index"]: s for s in parts}
+    # A chat turn on a lawyer's chosen tier may call only that tier's model, under its budget
+    # (tier_routing). The closer look always uses gpt-6.3-astra, so on a tier the parts' stored
+    # timelines are the answer.
+    closer_look = not tier_routing.active()
+    client = make_openai_client(api_key=os.getenv("OPENAI_API_KEY", ""))
+    filename = data.get("name") or ""
+    results = []
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(picked)))
+    try:
+        futures = {}
+        for idx in picked:
+            seg = by_index[idx]
+            if not seg.get("media") or not closer_look:
+                continue
+            ctx = contextvars.copy_context()
+            # One attempt only inside a chat turn: no retries, so nothing is spent on a bad answer
+            # that the chat would then be charged for. A miss falls back to the stored timeline.
+            futures[idx] = pool.submit(ctx.run, video_analysis.analyze_segment, client, seg["media"], idx,
+                                       seg["startSec"], seg["endSec"], filename, question,
+                                       budget_s=video_analysis.VIDEO_CHAT_TIMEOUT_S, max_attempts=1)
+        deadline = time.monotonic() + video_analysis.VIDEO_CHAT_TIMEOUT_S
+        for idx in picked:
+            seg = by_index[idx]
+            part = {"part": idx + 1, "from": video_analysis.clock(seg["startSec"]), "to": video_analysis.clock(seg["endSec"]),
+                    "timeline": seg["timeline"]}
+            fut = futures.get(idx)
+            if fut is None and not closer_look:
+                part["note"] = "This chat's model setting doesn't allow a closer look; answer from the stored timeline."
+            elif fut is None:
+                part["note"] = "This part can't be looked at again; its stored timeline is all there is."
+            else:
+                try:
+                    part["closer_look"] = fut.result(timeout=max(0.1, deadline - time.monotonic()))
+                except concurrent.futures.TimeoutError:
+                    part["note"] = "The closer look at this part didn't finish in time; answer from its stored timeline."
+                except Exception as e:
+                    _logger.warning("analyze_case_video id=%s part=%s failed: %s", case_document_id, idx, e)
+                    part["note"] = "The closer look at this part failed; answer from its stored timeline."
+            results.append(part)
+    finally:
+        pool.shutdown(wait=False)
+    message = None if analysis_ready else (
+        "The analysis of the whole video is still being prepared; these are the parts finished so far.")
+    return {"success": True, "id": case_document_id, "analysis_ready": analysis_ready, "parts": results,
+            **({"message": message} if message else {})}
+
+
 def get_case_document(
     case_document_id: str,
     case_document_chunk_ids: list = None,
