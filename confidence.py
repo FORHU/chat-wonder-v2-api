@@ -68,8 +68,9 @@ import logging
 import math
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 SCHEMA_VERSION = 1
 LN5 = math.log(5)
@@ -90,15 +91,23 @@ class Span:
     source: str  # "citation" | "provenance" | "entropy"
     why: str = ""
     ref: Optional[str] = None
+    #: Short machine code for `why` ("quoted" | "sourced" | "unsourced" | "citation"), so a client
+    #: can show its own localized hover text; with it, `why` is just the source's title (or "").
+    #: Only the Korean path sets it today; left out of the dict when unset so PH/UK payloads are
+    #: byte-for-byte what they were.
+    why_code: Optional[str] = None
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "quote": self.quote,
             "tier": self.tier,
             "source": self.source,
             "why": self.why,
             "ref": self.ref,
         }
+        if self.why_code:
+            d["why_code"] = self.why_code
+        return d
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +331,7 @@ def _candidate_sentences(text: str, limit: int = MAX_CANDIDATE_SENTENCES) -> Lis
 #: Same character class legal_citations._normalize_quote_text strips. Sources built from the
 #: legal pool come through collect_tool_result_text_corpus, which already removed these, so the
 #: sentence side has to drop them too or a real quotation (“...”) can never verbatim-match.
-_QUOTE_CHARS = re.compile(r'[\"“”‘’*_`]')
+_QUOTE_CHARS = re.compile(r'[\"“”‘’*_`「」『』〈〉《》]')
 
 
 _MARKUP_TAG_RE = re.compile(r"<[^<>]{0,2000}>")
@@ -341,7 +350,10 @@ def _clean_source(text: str) -> str:
 
 
 def _normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", _QUOTE_CHARS.sub("", text or "")).strip().casefold()
+    # NFC first: Hangul can arrive decomposed (NFD jamo) from some sources, which would never
+    # match the precomposed syllables the model writes. A no-op for ASCII.
+    text = unicodedata.normalize("NFC", text or "")
+    return re.sub(r"\s+", " ", _QUOTE_CHARS.sub("", text)).strip().casefold()
 
 
 def _toks(text: str) -> Set[str]:
@@ -457,40 +469,69 @@ QUOTE_MIN_CHARS = 20
 SOURCED_COVERAGE_THRESHOLD = 0.45
 
 
-def _is_verbatim_match(sentence: str, sources: List[str], *, normalized: bool = False) -> bool:
-    """Q(S) in the module docstring's formula: 1 if the normalized sentence (or a long enough
-    normalized source passage) is a substring of the other, else 0. QUOTE_MIN_CHARS keeps a
-    short, generic sentence from registering as a "quotation" of an unrelated source purely by
-    coincidence.
+#: QUOTE_MIN_CHARS is tuned for English. A Hangul syllable carries roughly two English letters'
+#: worth of content, so a Hangul-heavy sentence clears the bar at fewer characters. STARTING
+#: VALUE, to calibrate on dev KR traffic like every other constant here.
+QUOTE_MIN_CHARS_HANGUL = 12
 
-    `normalized=True` means `sources` were already passed through _normalize -- provenance_spans
-    does that once per turn, since sources are now full statute/judgment texts and
-    re-normalizing every one of them for every sentence would be quadratic in answer length."""
-    norm_s = _normalize(sentence)
-    if len(norm_s) < QUOTE_MIN_CHARS:
+_HANGUL_CHAR_RE = re.compile(r"[\uac00-\ud7a3\u1100-\u11ff\u3130-\u318f]")
+_LATIN_OR_HANGUL_RE = re.compile(r"[A-Za-z\uac00-\ud7a3\u1100-\u11ff\u3130-\u318f]")
+
+
+def is_hangul_heavy(text: str) -> bool:
+    """True when most of the letters in `text` are Hangul."""
+    letters = _LATIN_OR_HANGUL_RE.findall(text or "")
+    if not letters:
         return False
+    return len(_HANGUL_CHAR_RE.findall(text)) * 2 > len(letters)
+
+
+def _quote_min_chars(norm_s: str) -> int:
+    return QUOTE_MIN_CHARS_HANGUL if is_hangul_heavy(norm_s) else QUOTE_MIN_CHARS
+
+
+def _verbatim_source_index(sentence: str, sources: List[str], *, normalized: bool = False) -> int:
+    """Index of the first source `sentence` is a near-verbatim match of, or -1. See
+    _is_verbatim_match for the rule; this is the same check, returning WHICH source matched so
+    the Korean path can name it in the span's `why`."""
+    norm_s = _normalize(sentence)
+    min_chars = _quote_min_chars(norm_s)
+    if len(norm_s) < min_chars:
+        return -1
     # An elided quotation ("…frustration occurs … radically different …") is QUOTED when every
     # substantive fragment appears in ONE source -- never stitched across different sources.
-    # Fragments shorter than QUOTE_MIN_CHARS are connective ("and", "a thing") and are ignored,
+    # Fragments shorter than the minimum are connective ("and", "a thing") and are ignored,
     # but at least one fragment must clear that bar.
     fragments = [f.strip(" ,;:.") for f in _ELLIPSIS_RE.split(norm_s)]
-    fragments = [f for f in fragments if len(f) >= QUOTE_MIN_CHARS]
+    fragments = [f for f in fragments if len(f) >= min_chars]
     if not fragments:
-        return False
+        return -1
     elided = len(fragments) > 1 or _ELLIPSIS_RE.search(norm_s) is not None
-    for src in sources:
+    for i, src in enumerate(sources):
         norm_src = src if normalized else _normalize(src)
         if not norm_src:
             continue
         if norm_s in norm_src:
-            return True
+            return i
         if elided and all(f in norm_src for f in fragments):
-            return True
-        if len(norm_src) >= QUOTE_MIN_CHARS and norm_src in norm_s:
-            return True
+            return i
+        if len(norm_src) >= min_chars and norm_src in norm_s:
+            return i
         if _long_verbatim_run(norm_s, norm_src):
-            return True
-    return False
+            return i
+    return -1
+
+
+def _is_verbatim_match(sentence: str, sources: List[str], *, normalized: bool = False) -> bool:
+    """Q(S) in the module docstring's formula: 1 if the normalized sentence (or a long enough
+    normalized source passage) is a substring of the other, else 0. QUOTE_MIN_CHARS keeps a
+    short, generic sentence from registering as a "quotation" of an unrelated source purely by
+    coincidence (QUOTE_MIN_CHARS_HANGUL for a Hangul-heavy sentence).
+
+    `normalized=True` means `sources` were already passed through _normalize -- provenance_spans
+    does that once per turn, since sources are now full statute/judgment texts and
+    re-normalizing every one of them for every sentence would be quadratic in answer length."""
+    return _verbatim_source_index(sentence, sources, normalized=normalized) >= 0
 
 
 #: A long sentence is also QUOTED when one contiguous verbatim run covers at least this share of
@@ -502,10 +543,16 @@ QUOTE_RUN_MIN_CHARS = 100
 _RUN_WINDOW, _RUN_STEP = 40, 8
 
 
+#: QUOTE_RUN_MIN_CHARS for a Hangul-heavy sentence, on the same two-to-one reasoning as
+#: QUOTE_MIN_CHARS_HANGUL ("「근로기준법」 제23조제1항은 '...'라고 규정합니다" quotes ~60 characters).
+QUOTE_RUN_MIN_CHARS_HANGUL = 50
+
+
 def _long_verbatim_run(norm_s: str, norm_src: str) -> bool:
     """Longest run of consecutive 40-char windows of the sentence that all occur in the source,
     each found right after the previous one (so the run is contiguous in the source too)."""
-    need = max(QUOTE_RUN_MIN_CHARS, int(QUOTE_RUN_MIN_SHARE * len(norm_s)))
+    min_run = QUOTE_RUN_MIN_CHARS_HANGUL if is_hangul_heavy(norm_s) else QUOTE_RUN_MIN_CHARS
+    need = max(min_run, int(QUOTE_RUN_MIN_SHARE * len(norm_s)))
     if len(norm_s) < need or len(norm_src) < need:
         return False
     best = 0
@@ -675,6 +722,338 @@ def quoted_citation_spans(text: str, search_results) -> List[Span]:
     except Exception as e:
         logging.warning("confidence.quoted_citation_spans failed (no spans produced): %s", e)
     return spans
+
+
+# ---------------------------------------------------------------------------
+# Korean (legal_kr) -- code splits the sentences, one low-effort model call labels them
+# ---------------------------------------------------------------------------
+#
+# The English formula above can't read Korean: _WORD_RE only knows ASCII words, _SENT_SPLIT only
+# splits before A-Z/0-9, and the connectives are English. A Korean answer came out as one
+# UNSOURCED span covering the whole paragraph (checked locally, 2026-12-18). So for legal_kr:
+#   1. sentences are split by code (korean_sentences), so every quote is a verbatim slice of the
+#      rendered answer and still matches in the app;
+#   2. a sentence that is a near-verbatim quote of a retrieved source is QUOTED by the same
+#      deterministic check as PH/UK, with no model call;
+#   3. every other sentence is labelled SOURCED or UNSOURCED by ONE model call per turn
+#      (gpt-5.6-luna on low effort by default -- see the_server._kr_confidence_labeller);
+#   4. statute and case citations by name (「근로기준법」 제23조, 대법원 2023다12345) that match a
+#      retrieved Korean Law MCP result become citation spans with a stable `kr:` ref key, which
+#      ilovelawyer-api turns into a KR Library link.
+# Fails open: a timeout, an error or unparseable model output means NO payload for the turn,
+# never a turn painted UNSOURCED. A sentence the model skips simply gets no span.
+
+#: Sentence end inside a Korean paragraph: . ! ? (or their full-width forms) followed by
+#: whitespace, where the next character starts a new sentence -- Hangul, 「, (, a quote mark,
+#: or (as in English) a capital letter or digit.
+_KR_SENT_END = re.compile(r"[.!?。！？]\s+(?=[\uac00-\ud7a3\u1100-\u11ff「『(（\"'“‘A-Z0-9])")
+#: Korean dates ("2026. 1. 29.") -- a period inside or at the end of one never ends a sentence.
+_KR_DATE_RE = re.compile(r"\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.")
+#: A period right after an article/paragraph/item number ("제23조.", "제1항.", "제2호.") is a
+#: listing, not a sentence end -- Korean sentences end on a verb (…다.).
+_KR_PROVISION_END_RE = re.compile(r"(?:제\s*\d+\s*조(?:\s*의\s*\d+)?|\d+\s*항|\d+\s*호)$")
+
+
+def korean_sentences(text: str) -> List[str]:
+    """Splits one line of Korean prose into sentences. Unlike _SENT_SPLIT, splits when the next
+    sentence starts with Hangul, and never inside a date or right after a provision number."""
+    text = text or ""
+    protected = [(m.start(), m.end()) for m in _KR_DATE_RE.finditer(text)]
+    out: List[str] = []
+    start = 0
+    for m in _KR_SENT_END.finditer(text):
+        dot = m.start()
+        if any(s <= dot < e for s, e in protected):
+            continue
+        if _KR_PROVISION_END_RE.search(text[start:dot]):
+            continue
+        piece = text[start:dot + 1].strip()
+        if piece:
+            out.append(piece)
+        start = m.end()
+    tail = text[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+# Citations by name. ilovelawyer-api's KR citation-link rewrite (legal-citation-link-rewrite.ts)
+# uses the SAME patterns and the same key format -- change both together.
+#
+#   statute: 「근로기준법」 제23조, 「근로기준법」 제23조제1항, 근로기준법 제23조의2 제3호
+#   case:    대법원 2023다12345, 2023두54914, 서울고등법원 2019나2034567, 2020헌마123
+#
+# A bare (unbracketed) statute name must be one Hangul word ending in 법/법률/령/규칙, so ordinary
+# prose before "제N조" isn't swallowed into the name.
+KR_STATUTE_CITATION_RE = re.compile(
+    r"(?:「(?P<bname>[^」\n]{1,60})」|(?<![\uac00-\ud7a3])(?P<name>[\uac00-\ud7a3]{1,30}(?:법률|법|령|규칙)))"
+    r"\s*제\s*(?P<art>\d+)\s*조(?:\s*의\s*(?P<sub>\d+))?"
+    r"(?:\s*제?\s*(?P<para>\d+)\s*항)?(?:\s*제?\s*(?P<item>\d+)\s*호)?"
+)
+KR_CASE_CITATION_RE = re.compile(
+    r"(?:(?P<court>대법원|헌법재판소|[\uac00-\ud7a3]{2,10}(?:고등|지방|행정|가정|회생)법원(?:\s*[\uac00-\ud7a3]{1,6}지원)?)\s*)?"
+    r"(?<![\d\uac00-\ud7a3])(?P<num>\d{2,4}[\uac00-\ud7a3]{1,3}\d{1,7})(?!\d)"
+)
+
+
+def _compact(s: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFC", s or ""))
+
+
+@dataclass
+class KrCitation:
+    label: str  # the citation exactly as written in the answer
+    key: str    # "kr:law:근로기준법:제23조" | "kr:case:2023다12345"
+    kind: str   # "law" | "case"
+    name: str   # statute name, or the case number
+    article: Optional[str] = None  # "제23조" / "제23조의2"
+
+
+def find_kr_citations(text: str) -> List[KrCitation]:
+    """Every statute or case citation by name in `text`, in order (duplicates kept)."""
+    found: List[Tuple[int, KrCitation]] = []
+    taken: List[Tuple[int, int]] = []
+    for m in KR_STATUTE_CITATION_RE.finditer(text or ""):
+        name = _compact(m.group("bname") or m.group("name"))
+        art = f"제{m.group('art')}조" + (f"의{m.group('sub')}" if m.group("sub") else "")
+        label = m.group(0).strip()
+        found.append((m.start(), KrCitation(label=label, key=f"kr:law:{name}:{art}", kind="law", name=name, article=art)))
+        taken.append((m.start(), m.end()))
+    for m in KR_CASE_CITATION_RE.finditer(text or ""):
+        if any(s <= m.start("num") < e for s, e in taken):
+            continue
+        num = _compact(m.group("num"))
+        # A bare "2023년" or "12개" is not a case number: require a case-type marker of the
+        # usual 1-3 Hangul letters that isn't a counter word.
+        marker = re.sub(r"\d", "", num)
+        if marker in _NOT_CASE_MARKERS:
+            continue
+        found.append((m.start(), KrCitation(label=m.group(0).strip(), key=f"kr:case:{num}", kind="case", name=num)))
+    found.sort(key=lambda t: t[0])
+    return [c for _, c in found]
+
+
+#: Hangul that can follow a number in ordinary prose and would otherwise read as a case-type
+#: marker ("2023년", "3개월", "10일").
+_NOT_CASE_MARKERS = frozenset(
+    "년 월 일 개 개월 명 회 건 원 만원 억 억원 시 분 초 세 살 차 층 호 항 조 장 절 편 관 번 위 등 퍼센트 배 주 주일 년도 년간 일간".split()
+)
+
+
+def _kr_entry_matches(citation: KrCitation, title: str, text: str) -> bool:
+    hay = _compact(f"{title}\n{text}")
+    if citation.kind == "law":
+        return citation.name in hay and (citation.article or "") in hay
+    return citation.name in hay
+
+
+def kr_citation_spans(text: str, pool_entries: List[dict]) -> List[Span]:
+    """A citation by name gets a QUOTED citation span when a retrieved Korean Law MCP result is
+    that statute article or that decision (its title or text names both). `ref` is the stable
+    `kr:` key ilovelawyer-api maps to a KR Library link; a citation with no matching result gets
+    no span, same as an unresolved PH/UK link."""
+    spans: List[Span] = []
+    seen: Set[str] = set()
+    entries = [
+        (str(e.get("title") or ""), str(e.get("text") or ""))
+        for e in (pool_entries or []) if isinstance(e, dict)
+    ]
+    for c in find_kr_citations(text):
+        if c.key in seen:
+            continue
+        for title, body in entries:
+            if _kr_entry_matches(c, title, body):
+                seen.add(c.key)
+                spans.append(Span(quote=c.label, tier="QUOTED", source="citation",
+                                  why=title or c.label, ref=c.key, why_code="citation"))
+                break
+    return spans
+
+
+def kr_candidate_sentences(text: str, limit: int = MAX_CANDIDATE_SENTENCES) -> List[str]:
+    """_candidate_sentences for Korean: the same line handling and markdown cleanup (so quotes
+    match the rendered DOM), with korean_sentences in place of the English splitter and no
+    connective splitting -- the model labels each whole sentence. Citations by name are left IN
+    the quote: ilovelawyer-api removes a citation's text from the quotes only when it actually
+    turns it into a link (the app skips link text when matching), so an unlinked citation still
+    matches as plain prose."""
+    out: List[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.lstrip()
+        if not stripped:
+            continue
+        stripped = _HTML_ANCHOR_RE.sub("", stripped).strip()
+        stripped = _MD_HTTP_LINK_RE.sub("", stripped).strip()
+        if not stripped:
+            continue
+        table_row = _TABLE_ROW.match(stripped)
+        if table_row:
+            for cell in table_row.group(1).split("|"):
+                cleaned = _plain_for_match(cell)
+                if cleaned and not _TABLE_SEP_CELL.match(cleaned):
+                    out.append(cleaned)
+                    if len(out) >= limit:
+                        return out
+            continue
+        # Clean the whole line first, then split: list markers and bold never straddle a split.
+        for sentence in korean_sentences(_plain_for_match(stripped)):
+            if len(sentence) >= 2:
+                out.append(sentence)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+@dataclass
+class KrSource:
+    title: str
+    text: str
+    kind: str = "other"  # "statute" | "decision" | "other" -- statute/decision text goes first
+
+
+#: Characters of source text sent to the labeller, in total and per source. Statute and decision
+#: text first, so a long research turn can't crowd out the authorities. Calibrate on dev.
+KR_LABEL_SOURCE_BUDGET = int(os.getenv("CONFIDENCE_KR_SOURCE_BUDGET", "24000") or 24000)
+KR_LABEL_SOURCE_MAX = 8000
+#: At most this many sentences go to the model in one call; any past it get no span.
+KR_LABEL_MAX_SENTENCES = 200
+
+_KIND_ORDER = {"statute": 0, "decision": 1, "other": 2}
+
+KR_LABEL_SYSTEM = (
+    "You check a Korean legal answer against the sources that were available when it was written. "
+    "For each numbered sentence, decide:\n"
+    "- SOURCED: what the sentence states is supported by one of the numbered sources (it may be "
+    "paraphrased, summarised or applied to the user's facts, but the legal content comes from that source).\n"
+    "- UNSOURCED: no source supports it (the writer's own reasoning, general knowledge, advice, "
+    "or a claim the sources don't contain).\n"
+    "Judge only against the sources given. Headings, greetings and pure transitions are UNSOURCED.\n"
+    'Reply with JSON only, no prose: {"labels": [{"i": <sentence number>, "label": "SOURCED" | "UNSOURCED", '
+    '"source": <source number or null>}]}, one entry per sentence.'
+)
+
+
+def _budgeted_sources(sources: List[KrSource]) -> List[Tuple[int, KrSource, str]]:
+    """(original index, source, excerpt) within the character budget, statutes/decisions first."""
+    order = sorted(range(len(sources)), key=lambda i: (_KIND_ORDER.get(sources[i].kind, 2), i))
+    remaining = KR_LABEL_SOURCE_BUDGET
+    picked: List[Tuple[int, KrSource, str]] = []
+    for i in order:
+        if remaining <= 0:
+            break
+        src = sources[i]
+        body = _clean_source(src.text)
+        if not body:
+            continue
+        excerpt = body[:min(KR_LABEL_SOURCE_MAX, remaining)]
+        remaining -= len(excerpt)
+        picked.append((i, src, excerpt))
+    return picked
+
+
+def build_kr_label_prompt(sentences: List[str], sources: List[KrSource]) -> Tuple[str, List[int]]:
+    """The labeller's user message, and for each source number shown (1-based) the index into
+    `sources` it stands for."""
+    picked = _budgeted_sources(sources)
+    lines = ["SOURCES:"]
+    shown: List[int] = []
+    for n, (i, src, excerpt) in enumerate(picked, start=1):
+        shown.append(i)
+        lines.append(f"[{n}] {src.title or '(untitled)'}\n{excerpt}")
+    if not picked:
+        lines.append("(none)")
+    lines.append("\nSENTENCES:")
+    for n, s in enumerate(sentences, start=1):
+        lines.append(f"{n}. {s}")
+    return "\n".join(lines), shown
+
+
+_JSON_OBJ_RE = re.compile(r"\{.*\}", re.S)
+
+
+def parse_kr_labels(raw: str, n_sentences: int, n_sources: int) -> Optional[Dict[int, Tuple[str, Optional[int]]]]:
+    """{sentence index (0-based): (label, source number 1-based or None)}, or None when the
+    output isn't the JSON asked for. Entries out of range or with an unknown label are skipped
+    (that sentence gets no span); a source number out of range is dropped, keeping the label."""
+    if not raw:
+        return None
+    m = _JSON_OBJ_RE.search(raw)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+    except (ValueError, TypeError):
+        return None
+    labels = data.get("labels") if isinstance(data, dict) else None
+    if not isinstance(labels, list):
+        return None
+    out: Dict[int, Tuple[str, Optional[int]]] = {}
+    for item in labels:
+        if not isinstance(item, dict):
+            continue
+        i, label, src = item.get("i"), item.get("label"), item.get("source")
+        if not isinstance(i, int) or isinstance(i, bool) or not 1 <= i <= n_sentences:
+            continue
+        label = str(label or "").upper()
+        if label not in ("SOURCED", "UNSOURCED"):
+            continue
+        if not (isinstance(src, int) and not isinstance(src, bool) and 1 <= src <= n_sources):
+            src = None
+        out[i - 1] = (label, src)
+    return out
+
+
+def korean_provenance_spans(
+    final_text: str,
+    sources: List[KrSource],
+    labeller: Optional[Callable[[str, str], str]],
+) -> Optional[List[Span]]:
+    """legal_kr provenance spans (see this section's header comment). Returns None when the turn
+    should get NO payload: no labeller available, or the labeller raised (timeout) or returned
+    something unparseable. Otherwise every sentence QUOTED by the verbatim check, plus the
+    model's SOURCED/UNSOURCED for the rest (a sentence it skipped gets no span)."""
+    if not final_text:
+        return []
+    sentences = kr_candidate_sentences(final_text)
+    if not sentences:
+        return []
+    cleaned = [_clean_source(s.text) for s in sources]
+    norm_sources = [_normalize(t) for t in cleaned]
+    spans_by_index: Dict[int, Span] = {}
+    to_label: List[int] = []
+    for idx, sentence in enumerate(sentences):
+        hit = _verbatim_source_index(sentence, norm_sources, normalized=True)
+        if hit >= 0:
+            spans_by_index[idx] = Span(quote=sentence, tier="QUOTED", source="provenance",
+                                       why=sources[hit].title, why_code="quoted")
+        else:
+            to_label.append(idx)
+    to_label = to_label[:KR_LABEL_MAX_SENTENCES]
+    if to_label:
+        if labeller is None:
+            return None
+        batch = [sentences[i] for i in to_label]
+        user, shown = build_kr_label_prompt(batch, sources)
+        try:
+            raw = labeller(KR_LABEL_SYSTEM, user)
+        except Exception as e:  # timeout, API error -- fail open: no payload this turn
+            logging.warning("confidence.korean_provenance_spans: labeller failed, no payload: %s", e)
+            return None
+        labels = parse_kr_labels(raw, len(batch), len(shown))
+        if labels is None:
+            logging.warning("confidence.korean_provenance_spans: unparseable labeller output, no payload")
+            return None
+        for pos, (label, src_no) in labels.items():
+            idx = to_label[pos]
+            src = sources[shown[src_no - 1]] if src_no else None
+            if label == "SOURCED":
+                spans_by_index[idx] = Span(quote=sentences[idx], tier="SOURCED", source="provenance",
+                                           why=(src.title if src else ""), why_code="sourced")
+            else:
+                spans_by_index[idx] = Span(quote=sentences[idx], tier="UNSOURCED", source="provenance",
+                                           why="no available source supports this sentence",
+                                           why_code="unsourced")
+    return [spans_by_index[i] for i in sorted(spans_by_index)]
 
 
 # ---------------------------------------------------------------------------

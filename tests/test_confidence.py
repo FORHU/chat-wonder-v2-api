@@ -634,5 +634,229 @@ class ConfidenceSourcesTests(unittest.TestCase):
         self.assertEqual(spans[0].tier, "QUOTED")
 
 
+# ---------------------------------------------------------------------------
+# legal_kr: Korean splitter, verbatim check, model labelling, citation spans
+# ---------------------------------------------------------------------------
+
+_KR_FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "korean_law")
+
+
+def _kr_fixture(name):
+    with open(os.path.join(_KR_FIXTURES, name), encoding="utf-8") as f:
+        return f.read()
+
+
+_KR_LAW = _kr_fixture("law_articles_labor_standards.txt")
+_KR_CASE = _kr_fixture("get_decision_text_2026da202771.txt")
+_KR_LAW_TITLE = "근로기준법 제23조 해고 등의 제한"
+_KR_CASE_TITLE = "손해배상(기) (2026다202771)"
+
+_KR_ANSWER = (
+    "「근로기준법」 제23조제1항은 사용자는 근로자에게 정당한 이유 없이 해고, 휴직, 정직, 전직, 감봉, 그 밖의 징벌을 하지 못한다고 정합니다. "
+    "대법원 2026다202771, 2026. 8. 13. 선고 판결은 가집행선고 없이 지급한 돈은 임의 변제로 본다고 판단했습니다. "
+    "따라서 귀하는 노동위원회에 구제신청을 고려해 보실 수 있습니다."
+)
+
+
+def _fake_labeller(labels, calls=None):
+    def label(system, user):
+        if calls is not None:
+            calls.append((system, user))
+        return json.dumps({"labels": labels})
+    return label
+
+
+class KoreanSentenceSplitTests(unittest.TestCase):
+    def test_korean_paragraph_splits_into_sentences(self):
+        text = "사용자는 정당한 이유 없이 해고하지 못합니다. 따라서 해고는 무효입니다! 구제신청이 가능합니까? 「근로기준법」을 보십시오."
+        self.assertEqual(confidence.korean_sentences(text), [
+            "사용자는 정당한 이유 없이 해고하지 못합니다.",
+            "따라서 해고는 무효입니다!",
+            "구제신청이 가능합니까?",
+            "「근로기준법」을 보십시오.",
+        ])
+
+    def test_dates_and_case_numbers_stay_whole(self):
+        text = "대법원 1965. 8. 31. 선고 65다1311, 1312 판결이 있습니다. 이 판결은 1965.8.31.에 나왔습니다."
+        self.assertEqual(confidence.korean_sentences(text), [
+            "대법원 1965. 8. 31. 선고 65다1311, 1312 판결이 있습니다.",
+            "이 판결은 1965.8.31.에 나왔습니다.",
+        ])
+
+    def test_provision_numbers_do_not_end_a_sentence(self):
+        text = "관련 조문은 근로기준법 제23조. 제24조도 함께 보십시오."
+        self.assertEqual(len(confidence.korean_sentences(text)), 1)
+
+    def test_english_splitter_left_the_whole_paragraph_as_one(self):
+        # The bug this fixes: the English splitter never splits before Hangul.
+        self.assertNotEqual(len(confidence._candidate_sentences(_KR_ANSWER)), 3)
+        self.assertEqual(len(confidence.kr_candidate_sentences(_KR_ANSWER)), 3)
+
+    def test_markdown_is_cleaned_like_the_rendered_answer(self):
+        out = confidence.kr_candidate_sentences("## 결론\n- **해고는 무효**입니다. 구제신청이 가능합니다.")
+        self.assertEqual(out, ["결론", "해고는 무효입니다.", "구제신청이 가능합니다."])
+
+
+class KoreanVerbatimTests(unittest.TestCase):
+    def test_bracketed_statute_quote_is_quoted_with_no_model_call(self):
+        calls = []
+        answer = (
+            "「근로기준법」 제23조제1항은 “사용자는 근로자에게 정당한 이유 없이 해고, 휴직, 정직, 전직, 감봉, "
+            "그 밖의 징벌(懲罰)(이하 \"부당해고등\"이라 한다)을 하지 못한다”라고 규정합니다.\n"
+            "> 민사소송법 제215조 제2항에서 원상회복의 대상으로 규정하고 있는 ‘가집행의 선고에 따라 지급한 물건’이라 함은 가집행의 결과로서 피고가 원고에게 이행한 물건만을 의미한다."
+        )
+        sources = [confidence.KrSource(_KR_LAW_TITLE, _KR_LAW, "statute"),
+                   confidence.KrSource(_KR_CASE_TITLE, _KR_CASE, "decision")]
+        spans = confidence.korean_provenance_spans(answer, sources, _fake_labeller([], calls))
+        self.assertEqual([s.tier for s in spans], ["QUOTED", "QUOTED"])
+        self.assertEqual(spans[0].why, _KR_LAW_TITLE)
+        self.assertEqual(spans[1].why, _KR_CASE_TITLE)
+        self.assertEqual(spans[0].why_code, "quoted")
+        self.assertEqual(calls, [])
+
+    def test_corner_brackets_and_nfd_are_normalized(self):
+        import unicodedata
+        src = unicodedata.normalize("NFD", "근로기준법 제23조 사용자는 정당한 이유 없이 해고하지 못한다")
+        self.assertTrue(confidence._is_verbatim_match("「근로기준법」 제23조 사용자는 정당한 이유 없이 해고하지 못한다", [src]))
+
+    def test_hangul_quote_minimum_is_shorter_than_english(self):
+        # 14 Hangul characters: under the English 20-character bar, over the Hangul one.
+        self.assertTrue(confidence._is_verbatim_match("정당한 이유 없이 해고 못한다", ["사용자는 정당한 이유 없이 해고 못한다고 정한다"]))
+        self.assertFalse(confidence._is_verbatim_match("short phrase here", ["a short phrase here indeed"]))
+
+
+class KoreanLabellingTests(unittest.TestCase):
+    def _sources(self):
+        return [confidence.KrSource(_KR_LAW_TITLE, _KR_LAW, "statute"),
+                confidence.KrSource(_KR_CASE_TITLE, _KR_CASE, "decision")]
+
+    def test_model_labels_map_to_the_right_sentences(self):
+        calls = []
+        spans = confidence.korean_provenance_spans(_KR_ANSWER, self._sources(), _fake_labeller([
+            {"i": 1, "label": "SOURCED", "source": 1},
+            {"i": 2, "label": "SOURCED", "source": 2},
+            {"i": 3, "label": "UNSOURCED", "source": None},
+        ], calls))
+        self.assertEqual(len(calls), 1)  # one call per turn
+        self.assertEqual([s.tier for s in spans], ["SOURCED", "SOURCED", "UNSOURCED"])
+        self.assertTrue(spans[0].quote.startswith("「근로기준법」 제23조제1항은"))
+        self.assertEqual(spans[1].why, _KR_CASE_TITLE)
+        self.assertEqual([s.why_code for s in spans], ["sourced", "sourced", "unsourced"])
+        # Every quote is a verbatim slice of the answer, so it still matches in the app.
+        for s in spans:
+            self.assertIn(s.quote, _KR_ANSWER)
+
+    def test_timeout_sends_no_payload(self):
+        def boom(system, user):
+            raise TimeoutError("labeller timed out")
+        self.assertIsNone(confidence.korean_provenance_spans(_KR_ANSWER, self._sources(), boom))
+
+    def test_bad_json_sends_no_payload(self):
+        self.assertIsNone(confidence.korean_provenance_spans(_KR_ANSWER, self._sources(), lambda s, u: "SOURCED, SOURCED"))
+        self.assertIsNone(confidence.korean_provenance_spans(_KR_ANSWER, self._sources(), lambda s, u: '{"labels": "x"}'))
+
+    def test_no_labeller_sends_no_payload(self):
+        self.assertIsNone(confidence.korean_provenance_spans(_KR_ANSWER, self._sources(), None))
+
+    def test_a_skipped_sentence_gets_no_span(self):
+        spans = confidence.korean_provenance_spans(_KR_ANSWER, self._sources(), _fake_labeller([
+            {"i": 1, "label": "SOURCED", "source": 1},
+            {"i": 3, "label": "UNSOURCED"},
+            {"i": 9, "label": "SOURCED"},       # out of range: ignored
+            {"i": 2, "label": "MAYBE"},         # unknown label: ignored
+        ]))
+        self.assertEqual([s.tier for s in spans], ["SOURCED", "UNSOURCED"])
+
+    def test_source_budget_is_respected_and_authorities_go_first(self):
+        sources = [confidence.KrSource("search", "검색 " * 20000, "other")] + self._sources()
+        user, shown = confidence.build_kr_label_prompt(["문장."], sources)
+        self.assertEqual(shown[:2], [1, 2])  # statute and decision before the search listing
+        body = user.split("\nSENTENCES:")[0]
+        self.assertLessEqual(len(body), confidence.KR_LABEL_SOURCE_BUDGET + 500)
+        self.assertIn("정당한 이유 없이", body)
+
+
+class KoreanCitationSpanTests(unittest.TestCase):
+    def test_citations_by_name_get_stable_kr_keys(self):
+        cites = confidence.find_kr_citations(_KR_ANSWER + " 민법 제750조와 서울고등법원 2019나2034567 판결.")
+        self.assertEqual([c.key for c in cites], [
+            "kr:law:근로기준법:제23조", "kr:case:2026다202771", "kr:law:민법:제750조", "kr:case:2019나2034567",
+        ])
+        self.assertEqual(cites[0].label, "「근로기준법」 제23조제1항")
+        self.assertEqual(cites[1].label, "대법원 2026다202771")
+
+    def test_dates_and_counts_are_not_case_numbers(self):
+        self.assertEqual(confidence.find_kr_citations("2023년3월부터 3개월 동안 10일마다"), [])
+
+    def test_only_retrieved_authorities_become_citation_spans(self):
+        pool = [{"title": _KR_LAW_TITLE, "text": _KR_LAW},
+                {"title": _KR_CASE_TITLE, "text": _KR_CASE}]
+        spans = confidence.kr_citation_spans(_KR_ANSWER + " 민법 제750조도 참고하십시오.", pool)
+        self.assertEqual([(s.ref, s.tier, s.source) for s in spans], [
+            ("kr:law:근로기준법:제23조", "QUOTED", "citation"),
+            ("kr:case:2026다202771", "QUOTED", "citation"),
+        ])  # 민법 제750조 was never retrieved: no span
+
+    def test_citation_text_stays_in_the_sentence_quote(self):
+        # ilovelawyer-api removes it from the quote only once it really links the citation, so an
+        # unlinked citation still matches as plain prose.
+        self.assertIn("「근로기준법」 제23조제1항", confidence.kr_candidate_sentences(_KR_ANSWER)[0])
+
+
+class KoreanPayloadTests(unittest.TestCase):
+    def _state(self, labels):
+        st = SimpleNamespace(
+            last_search_legal_results=[{"title": _KR_LAW_TITLE, "text": _KR_LAW},
+                                       {"title": _KR_CASE_TITLE, "text": _KR_CASE}],
+            case_documents=None, prompt=[], openai_client=object())
+        return st
+
+    def test_stored_kr_turn_end_to_end(self):
+        st = self._state(None)
+        labeller = _fake_labeller([{"i": 1, "label": "SOURCED", "source": 1},
+                                   {"i": 2, "label": "SOURCED", "source": 2},
+                                   {"i": 3, "label": "UNSOURCED"}])
+        with patch.object(srv, "exhibit_texts", return_value=[]), \
+                patch.object(srv, "_kr_confidence_labeller", return_value=labeller), \
+                patch.dict(os.environ, {"LEGAL_CHAT_MODEL_KR": "kr-model", "LEGAL_CHAT_MODEL_PH": "ph-model"}):
+            payload = srv._build_kr_confidence_payload(_KR_ANSWER, st)
+        self.assertEqual(payload["persona"], "legal_kr")
+        self.assertEqual(payload["model"], "kr-model")  # not the PH env var any more
+        tiers = [(s["source"], s["tier"]) for s in payload["spans"]]
+        self.assertEqual(tiers[:2], [("citation", "QUOTED"), ("citation", "QUOTED")])
+        self.assertEqual([t for src, t in tiers if src == "provenance"], ["SOURCED", "SOURCED", "UNSOURCED"])
+        json.loads(confidence.to_frame(payload))
+
+    def test_kr_sources_keep_titles_and_kinds(self):
+        with patch.object(srv, "exhibit_texts", return_value=["계약서 본문입니다."]):
+            sources = srv._confidence_sources_kr(self._state(None))
+        self.assertEqual([s.kind for s in sources], ["statute", "decision", "other"])
+        self.assertIn("\n", sources[0].text)  # raw text, line structure kept for the prompt
+
+    def test_labeller_failure_means_no_payload(self):
+        with patch.object(srv, "exhibit_texts", return_value=[]), \
+                patch.object(srv, "_kr_confidence_labeller", return_value=lambda s, u: "not json"):
+            self.assertIsNone(srv._build_kr_confidence_payload(_KR_ANSWER, self._state(None)))
+
+    def test_labeller_uses_luna_low_effort_by_default(self):
+        seen = {}
+
+        def fake_create(client, **args):
+            seen.update(args)
+            return SimpleNamespace(output_text='{"labels": []}')
+
+        st = self._state(None)
+        with patch.object(srv.legal_responses_chain, "create_response", side_effect=fake_create), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CONFIDENCE_KR_MODEL", None)
+            srv._kr_confidence_labeller(st)("sys", "user")
+        self.assertEqual(seen["model"], "gpt-5.6-luna")
+        self.assertEqual(seen["reasoning"], {"effort": "low"})
+
+    def test_ph_and_uk_spans_have_no_why_code(self):
+        spans = confidence.provenance_spans("The employer must give a reason for dismissal.", ["employer reason dismissal"])
+        self.assertNotIn("why_code", spans[0].to_dict())
+
+
 if __name__ == "__main__":
     unittest.main()
