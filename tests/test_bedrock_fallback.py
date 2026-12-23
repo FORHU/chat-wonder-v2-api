@@ -1,0 +1,269 @@
+"""Amazon Bedrock fallback when OpenAI is out of credits (bedrock_fallback.py)."""
+import os
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+import httpx
+import openai
+
+import bedrock_fallback
+import llm_usage
+from legal_responses_chain import create_response
+
+ENV = {"AWS_BEARER_TOKEN_BEDROCK": "test-bedrock-key"}
+BEDROCK_LABEL = "bedrock/global.openai.gpt-6.2-astra"
+
+
+def _error(cls, status, body):
+    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    return cls("error", response=httpx.Response(status, request=request), body=body)
+
+
+def out_of_credits():
+    return _error(openai.RateLimitError, 429, {
+        "message": "You exceeded your current quota, please check your plan and billing details.",
+        "type": "insufficient_quota", "code": "insufficient_quota"})
+
+
+def rate_limited():
+    return _error(openai.RateLimitError, 429, {
+        "message": "Rate limit reached for requests", "type": "requests", "code": "rate_limit_exceeded"})
+
+
+def bad_request():
+    return _error(openai.BadRequestError, 400, {"message": "Unsupported parameter: 'reasoning_effort'"})
+
+
+def cc_usage(p, c):
+    return NS(prompt_tokens=p, completion_tokens=c, total_tokens=p + c,
+              prompt_tokens_details=NS(cached_tokens=0))
+
+
+class Endpoint:
+    """Records every create() call; raises the queued errors first, then returns `result`."""
+
+    def __init__(self, result=None, errors=()):
+        self.calls = []
+        self.errors = list(errors)
+        self.result = result
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.errors:
+            raise self.errors.pop(0)
+        result = self.result(kwargs) if callable(self.result) else self.result
+        return iter(result) if kwargs.get("stream") else result
+
+
+def openai_client(endpoint, base_url="https://api.openai.com/v1/"):
+    return NS(chat=NS(completions=endpoint), responses=endpoint, base_url=base_url,
+              with_options=lambda **kw: openai_client(endpoint, base_url))
+
+
+def completion(model, text="ok"):
+    return NS(model=model, usage=cc_usage(10, 5),
+              choices=[NS(message=NS(content=text, tool_calls=None), finish_reason="stop")])
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        bedrock_fallback.reset()
+        self.addCleanup(bedrock_fallback.reset)
+        env = patch.dict(os.environ, ENV)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("BEDROCK_REGION", "BEDROCK_FALLBACK_MODEL", "BEDROCK_FALLBACK_MODEL_MAP",
+                     "BEDROCK_FALLBACK_BASE_URL", "BEDROCK_FALLBACK_COOLDOWN_SECONDS",
+                     "BEDROCK_FALLBACK_ENABLED"):
+            os.environ.pop(name, None)
+        self.bedrock = Endpoint(result=lambda kw: completion("global.openai.gpt-6.2-astra", "from bedrock"))
+        patcher = patch.object(bedrock_fallback, "get_client", return_value=openai_client(
+            self.bedrock, "https://bedrock-runtime.ap-southeast-1.amazonaws.com/openai/v1"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class DetectionTests(unittest.TestCase):
+    def test_out_of_credits_is_recognised(self):
+        self.assertTrue(bedrock_fallback.is_out_of_credits(out_of_credits()))
+
+    def test_ordinary_rate_limit_is_not(self):
+        self.assertFalse(bedrock_fallback.is_out_of_credits(rate_limited()))
+
+    def test_other_errors_are_not(self):
+        self.assertFalse(bedrock_fallback.is_out_of_credits(bad_request()))
+        self.assertFalse(bedrock_fallback.is_out_of_credits(RuntimeError("insufficient_quota")))
+
+    def test_deepseek_and_bedrock_clients_are_not_openai(self):
+        self.assertTrue(bedrock_fallback.is_openai_client(NS(base_url="https://api.openai.com/v1/")))
+        self.assertFalse(bedrock_fallback.is_openai_client(NS(base_url="https://api.deepseek.com")))
+        self.assertFalse(bedrock_fallback.is_openai_client(
+            NS(base_url="https://bedrock-runtime.ap-southeast-1.amazonaws.com/openai/v1")))
+
+    def test_defaults_and_overrides(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(bedrock_fallback.enabled())
+            self.assertEqual(bedrock_fallback.base_url(),
+                             "https://bedrock-runtime.ap-southeast-1.amazonaws.com/openai/v1")
+            self.assertEqual(bedrock_fallback.bedrock_model("gpt-4o-mini"), "global.openai.gpt-6.2-astra")
+        with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": "k", "BEDROCK_REGION": "us-west-2",
+                                     "BEDROCK_FALLBACK_MODEL": "global.openai.gpt-6.2-sol",
+                                     "BEDROCK_FALLBACK_MODEL_MAP": '{"GPT-6.1-terra": "global.openai.gpt-6.1-terra"}'}):
+            self.assertTrue(bedrock_fallback.enabled())
+            self.assertIn("bedrock-runtime.us-west-2.amazonaws.com", bedrock_fallback.base_url())
+            self.assertEqual(bedrock_fallback.bedrock_model("gpt-6.1-terra"), "global.openai.gpt-6.1-terra")
+            self.assertEqual(bedrock_fallback.bedrock_model("gpt-5.6-luna"), "global.openai.gpt-6.2-sol")
+        with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": "k", "BEDROCK_FALLBACK_ENABLED": "false"}):
+            self.assertFalse(bedrock_fallback.enabled())
+
+
+class ChatCompletionsTests(Base):
+    def test_out_of_credits_retries_the_call_on_bedrock_and_records_usage_there(self):
+        turn = llm_usage.start_turn()
+        openai_endpoint = Endpoint(errors=[out_of_credits()])
+        client = llm_usage.UsageTrackingOpenAI(openai_client(openai_endpoint))
+        result = client.chat.completions.create(
+            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}],
+            temperature=0.2, logprobs=True, store=True, response_format={"type": "json_object"})
+        self.assertEqual(result.choices[0].message.content, "from bedrock")
+        sent = self.bedrock.calls[0]
+        self.assertEqual(sent["model"], "global.openai.gpt-6.2-astra")
+        self.assertEqual(sent["messages"], [{"role": "user", "content": "hi"}])
+        self.assertEqual(sent["response_format"], {"type": "json_object"})
+        for dropped in ("temperature", "logprobs", "store"):
+            self.assertNotIn(dropped, sent)
+        usage = turn.to_dict()
+        self.assertEqual((usage["model"], usage["total_tokens"]), (BEDROCK_LABEL, 15))
+
+    def test_later_calls_skip_openai_during_the_cooldown(self):
+        openai_endpoint = Endpoint(errors=[out_of_credits()], result=completion("gpt-4o-mini"))
+        client = llm_usage.UsageTrackingOpenAI(openai_client(openai_endpoint))
+        client.chat.completions.create(model="gpt-4o-mini", messages=[])
+        client.chat.completions.create(model="gpt-4o-mini", messages=[])
+        self.assertEqual((len(openai_endpoint.calls), len(self.bedrock.calls)), (1, 2))
+
+    def test_no_cooldown_when_set_to_zero(self):
+        os.environ["BEDROCK_FALLBACK_COOLDOWN_SECONDS"] = "0"
+        openai_endpoint = Endpoint(errors=[out_of_credits()], result=completion("gpt-4o-mini"))
+        client = llm_usage.UsageTrackingOpenAI(openai_client(openai_endpoint))
+        client.chat.completions.create(model="gpt-4o-mini", messages=[])
+        result = client.chat.completions.create(model="gpt-4o-mini", messages=[])
+        self.assertEqual(result.model, "gpt-4o-mini")
+        self.assertEqual((len(openai_endpoint.calls), len(self.bedrock.calls)), (2, 1))
+
+    def test_ordinary_rate_limit_is_not_redirected(self):
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[rate_limited()])))
+        with self.assertRaises(openai.RateLimitError):
+            client.chat.completions.create(model="gpt-4o-mini", messages=[])
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_without_a_bedrock_key_the_error_is_raised_as_today(self):
+        os.environ.pop("AWS_BEARER_TOKEN_BEDROCK")
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        with self.assertRaises(openai.RateLimitError):
+            client.chat.completions.create(model="gpt-4o-mini", messages=[])
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_deepseek_client_is_never_redirected(self):
+        endpoint = Endpoint(errors=[out_of_credits()])
+        client = llm_usage.UsageTrackingOpenAI(openai_client(endpoint, "https://api.deepseek.com"))
+        with self.assertRaises(openai.RateLimitError):
+            client.chat.completions.create(model="deepseek-chat", messages=[])
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_streamed_tool_call_comes_back_in_the_same_shape(self):
+        turn = llm_usage.start_turn()
+        chunks = [
+            NS(model="global.openai.gpt-6.2-astra", usage=None, choices=[NS(delta=NS(
+                content=None, tool_calls=[NS(index=0, id="call_1", function=NS(name="get_case", arguments='{"id"'))]))]),
+            NS(model="global.openai.gpt-6.2-astra", usage=None, choices=[NS(delta=NS(
+                content=None, tool_calls=[NS(index=0, id=None, function=NS(name=None, arguments=': 7}'))]))]),
+            NS(model="global.openai.gpt-6.2-astra", usage=cc_usage(30, 4), choices=[]),
+        ]
+        self.bedrock.result = chunks
+        tools = [{"type": "function", "function": {"name": "get_case", "parameters": {"type": "object"}}}]
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        out = list(client.chat.completions.create(model="gpt-6.1-sol", messages=[], tools=tools,
+                                                  tool_choice="auto", parallel_tool_calls=False, stream=True))
+        self.assertEqual(len(out), 2)  # the usage-only chunk is recorded, not passed on
+        args = "".join(c.choices[0].delta.tool_calls[0].function.arguments for c in out)
+        self.assertEqual(args, '{"id": 7}')
+        sent = self.bedrock.calls[0]
+        self.assertEqual(sent["stream_options"], {"include_usage": True})
+        self.assertEqual(sent["tools"], tools)
+        self.assertEqual(turn.to_dict()["model"], BEDROCK_LABEL)
+
+    def test_a_rejected_optional_field_is_retried_without_it(self):
+        self.bedrock.errors = [bad_request()]
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        result = client.chat.completions.create(model="gpt-5.6-terra", messages=[], reasoning_effort="none",
+                                                parallel_tool_calls=False)
+        self.assertEqual(result.choices[0].message.content, "from bedrock")
+        self.assertIn("reasoning_effort", self.bedrock.calls[0])
+        self.assertNotIn("reasoning_effort", self.bedrock.calls[1])
+        self.assertNotIn("parallel_tool_calls", self.bedrock.calls[1])
+
+
+class ResponsesApiTests(Base):
+    def test_streamed_response_falls_back_with_store_off_and_usage_recorded(self):
+        turn = llm_usage.start_turn()
+        events = [
+            NS(type="response.output_text.delta", delta="Answer"),
+            NS(type="response.completed", response=NS(
+                model="global.openai.gpt-6.2-astra",
+                usage=NS(input_tokens=40, output_tokens=8, input_tokens_details=NS(cached_tokens=0)))),
+        ]
+        self.bedrock.result = events
+        client = openai_client(Endpoint(errors=[out_of_credits()]))
+        out = list(create_response(client, model="gpt-5.6-terra", input=[{"role": "user", "content": "q"}],
+                                   stream=True, reasoning={"effort": "high"}, tools=[], tool_choice="auto"))
+        self.assertEqual([e.type for e in out], ["response.output_text.delta", "response.completed"])
+        sent = self.bedrock.calls[0]
+        self.assertEqual(sent["model"], "global.openai.gpt-6.2-astra")
+        self.assertIs(sent["store"], False)
+        self.assertEqual(sent["reasoning"], {"effort": "high"})
+        usage = turn.to_dict()
+        self.assertEqual((usage["model"], usage["prompt_tokens"]), (BEDROCK_LABEL, 40))
+
+    def test_non_streamed_response_uses_the_model_map(self):
+        os.environ["BEDROCK_FALLBACK_MODEL_MAP"] = '{"gpt-6.1-terra": "global.openai.gpt-6.1-terra"}'
+        self.bedrock.result = lambda kw: NS(model=kw["model"], output_text="judge says ok",
+                                            usage=NS(input_tokens=3, output_tokens=2))
+        client = openai_client(Endpoint(errors=[out_of_credits()]))
+        result = create_response(client, model="gpt-6.1-terra", input=[], reasoning={"effort": "low"}, timeout=90)
+        self.assertEqual(result.output_text, "judge says ok")
+        self.assertEqual(result.model, "bedrock/global.openai.gpt-6.1-terra")
+        self.assertEqual(self.bedrock.calls[0]["timeout"], 90)
+
+    def test_openai_is_used_when_it_has_credits(self):
+        openai_endpoint = Endpoint(result=NS(model="gpt-5.6-terra", output_text="openai",
+                                             usage=NS(input_tokens=1, output_tokens=1)))
+        result = create_response(openai_client(openai_endpoint), model="gpt-5.6-terra", input=[])
+        self.assertEqual(result.output_text, "openai")
+        self.assertIs(openai_endpoint.calls[0]["store"], False)
+        self.assertEqual(self.bedrock.calls, [])
+
+
+class ClientTests(unittest.TestCase):
+    def tearDown(self):
+        bedrock_fallback.reset()
+
+    def test_client_points_the_openai_sdk_at_bedrock_with_the_api_key(self):
+        bedrock_fallback.reset()
+        with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": "abc", "BEDROCK_REGION": ""}):
+            client = bedrock_fallback.get_client()
+            self.assertEqual(client.api_key, "abc")
+            self.assertEqual(str(client.base_url),
+                             "https://bedrock-runtime.ap-southeast-1.amazonaws.com/openai/v1/")
+            self.assertIs(bedrock_fallback.get_client(), client)
+
+    def test_no_key_no_client(self):
+        bedrock_fallback.reset()
+        with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": ""}):
+            with self.assertRaises(bedrock_fallback.BedrockFallbackError):
+                bedrock_fallback.get_client()
+
+
+if __name__ == "__main__":
+    unittest.main()

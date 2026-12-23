@@ -210,7 +210,7 @@ class _CompletionsProxy:
             kwargs["stream_options"] = {"include_usage": True}
         billed_call = tier_routing.authorize(kwargs, responses=False)
         endpoint = self._client.with_options(max_retries=0).chat.completions if billed_call else self._inner
-        result = endpoint.create(*args, **kwargs)
+        result = self._create_or_fall_back(endpoint, args, kwargs)
         if billed_call and not streaming:
             billed_call.settle(_get(result, "usage"), _get(result, "model"))
         try:
@@ -222,6 +222,20 @@ class _CompletionsProxy:
         except Exception:
             pass
         return result
+
+    def _create_or_fall_back(self, endpoint, args, kwargs):
+        """endpoint.create, or the same call on Amazon Bedrock when OpenAI is out of credits
+        (bedrock_fallback). A Bedrock result reports its model as "bedrock/<id>", so the usage
+        recorded below shows which provider answered."""
+        import bedrock_fallback
+        if not args and bedrock_fallback.should_skip_openai(self._client):
+            return bedrock_fallback.chat_create(kwargs)
+        try:
+            return endpoint.create(*args, **kwargs)
+        except Exception as error:
+            if args or not bedrock_fallback.should_fall_back(self._client, error):
+                raise
+            return bedrock_fallback.chat_create(kwargs)
 
 
 class _ChatProxy:

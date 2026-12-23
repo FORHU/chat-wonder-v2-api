@@ -30,6 +30,7 @@ import uuid
 from types import SimpleNamespace
 from typing import List, Optional
 
+import bedrock_fallback
 import decisions_research
 import llm_usage
 import routing_overrides
@@ -53,6 +54,10 @@ def create_response(client, **args):
     This does not remove OpenAI's own short-lived abuse-monitoring copy; that needs
     Zero Data Retention on the OpenAI account. test_responses_store.py fails if a
     direct responses.create call is added anywhere else.
+
+    When OpenAI answers that the account is out of credits, the same call goes to the
+    matching OpenAI model on Amazon Bedrock instead (bedrock_fallback), still with
+    store=False; its usage is recorded under "bedrock/<model id>".
     """
     turn = llm_usage.current()  # captured now: a stream may be consumed on another thread
     if model_registry.current_routing_tenant():
@@ -61,7 +66,7 @@ def create_response(client, **args):
     billed_call = tier_routing.authorize(args, responses=True)
     if billed_call:
         client = client.with_options(max_retries=0)
-    result = client.responses.create(**{**args, "store": False})
+    result = _create_or_fall_back(client, args)
     if billed_call and not args.get("stream"):
         billed_call.settle(getattr(result, "usage", None), getattr(result, "model", None))
     try:
@@ -71,6 +76,33 @@ def create_response(client, **args):
     except Exception:
         pass
     return result
+
+
+def _send(client, args):
+    """The one Responses API request in this app, for OpenAI and Bedrock alike."""
+    return client.responses.create(**args)
+
+
+def _create_or_fall_back(client, args):
+    """OpenAI first; Amazon Bedrock when OpenAI is out of credits (see bedrock_fallback)."""
+    if bedrock_fallback.should_skip_openai(client):
+        return _bedrock_response(args)
+    try:
+        return _send(client, {**args, "store": False})
+    except Exception as error:
+        if not bedrock_fallback.should_fall_back(client, error):
+            raise
+        return _bedrock_response(args)
+
+
+def _bedrock_response(args):
+    bedrock_args = {**bedrock_fallback.responses_args(args), "store": False}
+    name = bedrock_fallback.label(bedrock_args["model"])
+    bedrock = bedrock_fallback.get_client()
+    result = bedrock_fallback.call_with_retry(lambda **kw: _send(bedrock, kw), bedrock_args, responses=True)
+    if bedrock_args.get("stream"):
+        return bedrock_fallback.relabel_events(result, name)
+    return bedrock_fallback.relabel_result(result, name)
 
 
 def _tracked_events(stream, turn, billed_call=None):
