@@ -97,9 +97,9 @@ def _create_or_fall_back(client, args):
 
 def _bedrock_response(args):
     bedrock_args = {**bedrock_fallback.responses_args(args), "store": False}
-    name = bedrock_fallback.label(bedrock_args["model"])
     bedrock = bedrock_fallback.get_client()
-    result = bedrock_fallback.call_with_retry(lambda **kw: _send(bedrock, kw), bedrock_args, responses=True)
+    result, model = bedrock_fallback.call_with_retry(lambda **kw: _send(bedrock, kw), bedrock_args, responses=True)
+    name = bedrock_fallback.label(model)
     if bedrock_args.get("stream"):
         return bedrock_fallback.relabel_events(result, name)
     return bedrock_fallback.relabel_result(result, name)

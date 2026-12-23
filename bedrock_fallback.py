@@ -11,7 +11,9 @@ Bedrock serves OpenAI's GPT models on an OpenAI-compatible endpoint
 and the Responses API, authenticated with a Bedrock API key sent as the bearer token. So the
 fallback is just a second `openai.OpenAI` client with that base URL: tool calls, streaming and
 JSON mode come back in the same shapes the rest of this app already reads. Only the model id
-changes, because Bedrock names its models differently (global.openai.gpt-6.2-astra, ...).
+changes, because Bedrock names its models differently: each OpenAI model falls back to the same
+model on Bedrock (gpt-6.1-terra -> global.openai.gpt-6.1-terra; see BUILTIN_MODEL_MAP), and the
+older OpenAI models that Bedrock does not carry fall back to the nearest one it does.
 
 Hooked in at the two places every OpenAI chat call already goes through:
 llm_usage._CompletionsProxy.create (Chat Completions) and legal_responses_chain.create_response
@@ -21,12 +23,13 @@ Configuration (environment):
 
     AWS_BEARER_TOKEN_BEDROCK           Bedrock API key. Required: unset means no fallback at all.
     BEDROCK_REGION                     Region of the Bedrock project. Default ap-southeast-1.
-    BEDROCK_FALLBACK_MODEL             Bedrock model id for fallback calls.
+    BEDROCK_FALLBACK_MODEL             Bedrock model id for any model that has no match in
+                                       BUILTIN_MODEL_MAP or BEDROCK_FALLBACK_MODEL_MAP, and the
+                                       second try when Bedrock refuses a matched model.
                                        Default global.openai.gpt-6.2-astra.
-    BEDROCK_FALLBACK_MODEL_MAP         Optional JSON object, OpenAI model id -> Bedrock model id, for
-                                       models that should fall back to a specific twin, e.g.
-                                       {"gpt-6.1-terra": "global.openai.gpt-6.1-terra"}.
-                                       Models not listed use BEDROCK_FALLBACK_MODEL.
+    BEDROCK_FALLBACK_MODEL_MAP         Optional JSON object, OpenAI model id -> Bedrock model id.
+                                       Adds to BUILTIN_MODEL_MAP and wins over it, e.g.
+                                       {"gpt-4o": "global.openai.gpt-6-luna"}.
     BEDROCK_FALLBACK_BASE_URL          Optional full base URL, overriding the one built from
                                        BEDROCK_REGION.
     BEDROCK_FALLBACK_COOLDOWN_SECONDS  After OpenAI reports no credits, calls go straight to Bedrock
@@ -48,6 +51,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Iterable, Iterator, Optional
@@ -57,6 +61,26 @@ log = logging.getLogger(__name__)
 DEFAULT_REGION = "ap-southeast-1"
 DEFAULT_MODEL = "global.openai.gpt-6.2-astra"
 MODEL_PREFIX = "bedrock/"
+
+# Every OpenAI chat model chat-wonder-v2-api or ilovelawyer-api asks for, mapped to the closest
+# model Bedrock serves on bedrock-runtime through a global cross-Region profile (reachable from
+# ap-southeast-1). GPT-5.6 and GPT-6.x have an identical twin on Bedrock. gpt-4o / gpt-4.1 /
+# gpt-4 / gpt-3.5 are not on Bedrock: the "mini" and 3.5 ones go to GPT-5.6 Luna (OpenAI's fast,
+# low-cost tier), the full-size ones to GPT-5.6 Terra (its balanced mid tier).
+# A dated snapshot ("gpt-5.6-luna-2026-09-01") is looked up without its date.
+_TWINS = ("gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-luna", "gpt-6-sol", "gpt-6-astra",
+          "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra")
+BUILTIN_MODEL_MAP = {
+    **{model: f"global.openai.{model}" for model in _TWINS},
+    "gpt-4o-mini": "global.openai.gpt-5.6-luna",
+    "gpt-4.1-mini": "global.openai.gpt-5.6-luna",
+    "gpt-4.1-nano": "global.openai.gpt-5.6-luna",
+    "gpt-3.5-turbo": "global.openai.gpt-5.6-luna",
+    "gpt-4o": "global.openai.gpt-5.6-terra",
+    "gpt-4.1": "global.openai.gpt-5.6-terra",
+    "gpt-4": "global.openai.gpt-5.6-terra",
+    "gpt-4-turbo": "global.openai.gpt-5.6-terra",
+}
 
 # OpenAI error codes that mean "this account cannot pay for calls", as opposed to "slow down".
 _OUT_OF_CREDIT_CODES = frozenset({"insufficient_quota"})
@@ -130,10 +154,23 @@ def _model_map() -> dict:
     return {str(k).strip().lower(): str(v).strip() for k, v in data.items() if str(v).strip()}
 
 
+_SNAPSHOT_DATE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+
+
+def default_model() -> str:
+    return (os.getenv("BEDROCK_FALLBACK_MODEL") or "").strip() or DEFAULT_MODEL
+
+
 def bedrock_model(openai_model: Optional[str]) -> str:
-    """The Bedrock model id that stands in for `openai_model`."""
-    mapped = _model_map().get((openai_model or "").strip().lower())
-    return mapped or (os.getenv("BEDROCK_FALLBACK_MODEL") or "").strip() or DEFAULT_MODEL
+    """The Bedrock model id that stands in for `openai_model`: BEDROCK_FALLBACK_MODEL_MAP, then
+    BUILTIN_MODEL_MAP (each with and without a snapshot date), then BEDROCK_FALLBACK_MODEL."""
+    name = (openai_model or "").strip().lower()
+    undated = _SNAPSHOT_DATE.sub("", name)
+    for table in (_model_map(), BUILTIN_MODEL_MAP):
+        for key in (name, undated):
+            if key and table.get(key):
+                return table[key]
+    return default_model()
 
 
 def _cooldown_seconds() -> float:
@@ -250,18 +287,30 @@ def minimal_args(args: dict, *, responses: bool) -> dict:
     return {k: args[k] for k in keys if k in args}
 
 
+_REFUSED = (400, 403, 404, 422)
+
+
 def call_with_retry(create, args: dict, *, responses: bool):
-    """create(**args); if Bedrock rejects the request (400/422), retry once with only the basic
-    fields, in case one of the optional ones is not supported there."""
-    try:
-        return create(**args)
-    except Exception as error:
-        minimal = minimal_args(args, responses=responses)
-        if _status(error) not in (400, 422) or minimal == args:
-            raise
-        log.warning("[bedrock-fallback] Bedrock rejected the request (%s); retrying with the basic fields only",
-                    error)
-        return create(**minimal)
+    """create(**args). If Bedrock refuses the request (400/403/404/422), try again with only the
+    basic fields, in case an optional one is not supported there; if that is refused too and the
+    model was a matched twin, try once more on BEDROCK_FALLBACK_MODEL, in case the twin is not
+    enabled on the account or in the region. At most three requests; the last error is raised.
+    Returns (result, the model id that answered)."""
+    attempts = [args]
+    minimal = minimal_args(args, responses=responses)
+    if minimal != args:
+        attempts.append(minimal)
+    if args.get("model") != default_model():
+        attempts.append({**minimal, "model": default_model()})
+    for number, attempt in enumerate(attempts, 1):
+        try:
+            return create(**attempt), attempt.get("model")
+        except Exception as error:
+            if _status(error) not in _REFUSED or number == len(attempts):
+                raise
+            log.warning("[bedrock-fallback] Bedrock refused %s (%s); trying again with %s",
+                        attempt.get("model"), error, "basic fields only"
+                        if attempts[number]["model"] == attempt.get("model") else attempts[number]["model"])
 
 
 def label(bedrock_model_id: str) -> str:
@@ -304,8 +353,8 @@ def chat_create(openai_args: dict):
     """One Chat Completions call on Bedrock, standing in for the OpenAI call `openai_args`.
     Returns what the OpenAI SDK returns: a completion, or an iterator of chunks when streaming."""
     args = chat_args(openai_args)
-    name = label(args["model"])
-    result = call_with_retry(get_client().chat.completions.create, args, responses=False)
+    result, model = call_with_retry(get_client().chat.completions.create, args, responses=False)
+    name = label(model)
     if args.get("stream"):
         return relabel_chunks(result, name)
     return relabel_result(result, name)

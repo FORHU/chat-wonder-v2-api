@@ -12,7 +12,7 @@ import llm_usage
 from legal_responses_chain import create_response
 
 ENV = {"AWS_BEARER_TOKEN_BEDROCK": "test-bedrock-key"}
-BEDROCK_LABEL = "bedrock/global.openai.gpt-6.2-astra"
+LUNA = "global.openai.gpt-5.6-luna"
 
 
 def _error(cls, status, body):
@@ -33,6 +33,10 @@ def rate_limited():
 
 def bad_request():
     return _error(openai.BadRequestError, 400, {"message": "Unsupported parameter: 'reasoning_effort'"})
+
+
+def access_denied():
+    return _error(openai.PermissionDeniedError, 403, {"message": "You don't have access to the model"})
 
 
 def cc_usage(p, c):
@@ -106,16 +110,42 @@ class DetectionTests(unittest.TestCase):
             self.assertFalse(bedrock_fallback.enabled())
             self.assertEqual(bedrock_fallback.base_url(),
                              "https://bedrock-runtime.ap-southeast-1.amazonaws.com/openai/v1")
-            self.assertEqual(bedrock_fallback.bedrock_model("gpt-4o-mini"), "global.openai.gpt-6.2-astra")
+            self.assertEqual(bedrock_fallback.bedrock_model("some-new-model"), "global.openai.gpt-6.2-astra")
         with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": "k", "BEDROCK_REGION": "us-west-2",
                                      "BEDROCK_FALLBACK_MODEL": "global.openai.gpt-6.2-sol",
-                                     "BEDROCK_FALLBACK_MODEL_MAP": '{"GPT-6.1-terra": "global.openai.gpt-6.1-terra"}'}):
+                                     "BEDROCK_FALLBACK_MODEL_MAP": '{"GPT-6.1-terra": "global.openai.gpt-6.3-astra"}'}):
             self.assertTrue(bedrock_fallback.enabled())
             self.assertIn("bedrock-runtime.us-west-2.amazonaws.com", bedrock_fallback.base_url())
-            self.assertEqual(bedrock_fallback.bedrock_model("gpt-6.1-terra"), "global.openai.gpt-6.1-terra")
-            self.assertEqual(bedrock_fallback.bedrock_model("gpt-5.6-luna"), "global.openai.gpt-6.2-sol")
+            self.assertEqual(bedrock_fallback.bedrock_model("gpt-6.1-terra"), "global.openai.gpt-6.3-astra")
+            self.assertEqual(bedrock_fallback.bedrock_model("gpt-5.6-luna"), LUNA)
+            self.assertEqual(bedrock_fallback.bedrock_model("some-new-model"), "global.openai.gpt-6.2-sol")
         with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": "k", "BEDROCK_FALLBACK_ENABLED": "false"}):
             self.assertFalse(bedrock_fallback.enabled())
+
+
+class ModelMatchTests(unittest.TestCase):
+    # Every chat model id found in chat-wonder-v2-api and ilovelawyer-api on 2026-12-23.
+    TWINS = ("gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-luna", "gpt-6-sol", "gpt-6-astra",
+             "gpt-6.1-terra", "gpt-6.1-sol")
+
+    def setUp(self):
+        env = patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_each_gpt_5_6_and_6_model_falls_back_to_the_same_model_on_bedrock(self):
+        for model in self.TWINS:
+            self.assertEqual(bedrock_fallback.bedrock_model(model), f"global.openai.{model}")
+
+    def test_older_models_go_to_the_nearest_tier(self):
+        for model in ("gpt-4o-mini", "gpt-4.1-mini", "gpt-3.5-turbo"):
+            self.assertEqual(bedrock_fallback.bedrock_model(model), LUNA)
+        for model in ("gpt-4o", "gpt-4.1", "gpt-4"):
+            self.assertEqual(bedrock_fallback.bedrock_model(model), "global.openai.gpt-5.6-terra")
+
+    def test_a_dated_snapshot_matches_its_model(self):
+        self.assertEqual(bedrock_fallback.bedrock_model("gpt-5.6-luna-2026-09-01"), LUNA)
+        self.assertEqual(bedrock_fallback.bedrock_model("GPT-6-Sol"), "global.openai.gpt-6-sol")
 
 
 class ChatCompletionsTests(Base):
@@ -128,13 +158,13 @@ class ChatCompletionsTests(Base):
             temperature=0.2, logprobs=True, store=True, response_format={"type": "json_object"})
         self.assertEqual(result.choices[0].message.content, "from bedrock")
         sent = self.bedrock.calls[0]
-        self.assertEqual(sent["model"], "global.openai.gpt-6.2-astra")
+        self.assertEqual(sent["model"], LUNA)
         self.assertEqual(sent["messages"], [{"role": "user", "content": "hi"}])
         self.assertEqual(sent["response_format"], {"type": "json_object"})
         for dropped in ("temperature", "logprobs", "store"):
             self.assertNotIn(dropped, sent)
         usage = turn.to_dict()
-        self.assertEqual((usage["model"], usage["total_tokens"]), (BEDROCK_LABEL, 15))
+        self.assertEqual((usage["model"], usage["total_tokens"]), ("bedrock/" + LUNA, 15))
 
     def test_later_calls_skip_openai_during_the_cooldown(self):
         openai_endpoint = Endpoint(errors=[out_of_credits()], result=completion("gpt-4o-mini"))
@@ -192,7 +222,8 @@ class ChatCompletionsTests(Base):
         sent = self.bedrock.calls[0]
         self.assertEqual(sent["stream_options"], {"include_usage": True})
         self.assertEqual(sent["tools"], tools)
-        self.assertEqual(turn.to_dict()["model"], BEDROCK_LABEL)
+        self.assertEqual(sent["model"], "global.openai.gpt-6.1-sol")
+        self.assertEqual(turn.to_dict()["model"], "bedrock/global.openai.gpt-6.1-sol")
 
     def test_a_rejected_optional_field_is_retried_without_it(self):
         self.bedrock.errors = [bad_request()]
@@ -203,6 +234,22 @@ class ChatCompletionsTests(Base):
         self.assertIn("reasoning_effort", self.bedrock.calls[0])
         self.assertNotIn("reasoning_effort", self.bedrock.calls[1])
         self.assertNotIn("parallel_tool_calls", self.bedrock.calls[1])
+
+    def test_a_refused_twin_is_retried_on_the_default_model(self):
+        turn = llm_usage.start_turn()
+        self.bedrock.errors = [access_denied()]
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        client.chat.completions.create(model="gpt-6-sol", messages=[])
+        self.assertEqual([c["model"] for c in self.bedrock.calls],
+                         ["global.openai.gpt-6-sol", "global.openai.gpt-6.2-astra"])
+        self.assertEqual(turn.to_dict()["model"], "bedrock/global.openai.gpt-6.2-astra")
+
+    def test_the_last_refusal_is_raised(self):
+        self.bedrock.errors = [access_denied(), access_denied(), access_denied()]
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        with self.assertRaises(openai.PermissionDeniedError):
+            client.chat.completions.create(model="gpt-6-sol", messages=[], reasoning_effort="low")
+        self.assertEqual(len(self.bedrock.calls), 3)
 
 
 class ResponsesApiTests(Base):
@@ -220,14 +267,13 @@ class ResponsesApiTests(Base):
                                    stream=True, reasoning={"effort": "high"}, tools=[], tool_choice="auto"))
         self.assertEqual([e.type for e in out], ["response.output_text.delta", "response.completed"])
         sent = self.bedrock.calls[0]
-        self.assertEqual(sent["model"], "global.openai.gpt-6.2-astra")
+        self.assertEqual(sent["model"], "global.openai.gpt-5.6-terra")
         self.assertIs(sent["store"], False)
         self.assertEqual(sent["reasoning"], {"effort": "high"})
         usage = turn.to_dict()
-        self.assertEqual((usage["model"], usage["prompt_tokens"]), (BEDROCK_LABEL, 40))
+        self.assertEqual((usage["model"], usage["prompt_tokens"]), ("bedrock/global.openai.gpt-5.6-terra", 40))
 
     def test_non_streamed_response_uses_the_model_map(self):
-        os.environ["BEDROCK_FALLBACK_MODEL_MAP"] = '{"gpt-6.1-terra": "global.openai.gpt-6.1-terra"}'
         self.bedrock.result = lambda kw: NS(model=kw["model"], output_text="judge says ok",
                                             usage=NS(input_tokens=3, output_tokens=2))
         client = openai_client(Endpoint(errors=[out_of_credits()]))
