@@ -2788,6 +2788,11 @@ def analyze_document(s3_key: str, filename: str = None) -> dict:
         if not extracted_text:
             return {"success": False, "error": "No text could be extracted from the document."}
 
+        # This file came from S3, not through ilovelawyer-api's masking: hide PH ID numbers here
+        # before the analysis model reads it (pii_mask.py).
+        from pii_mask import mask_ph_text
+        extracted_text = mask_ph_text(extracted_text)
+
         CHAR_LIMIT = 50000
         truncated = len(extracted_text) > CHAR_LIMIT
         if truncated:
