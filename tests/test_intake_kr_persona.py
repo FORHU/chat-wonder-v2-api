@@ -105,6 +105,8 @@ class IntakeKrRoutingTests(unittest.TestCase):
         self.assertNotIn("find_lawyer", names)
         # Same reason as the UK intake: no scope check without sync_active_case_documents.
         self.assertNotIn("get_case_document", names)
+        # Nor analyze_case_video: it reads case videos by the same scope check.
+        self.assertNotIn("analyze_case_video", names)
 
 
 class IntakeKrPromptTests(unittest.TestCase):

@@ -36,6 +36,8 @@ class IntakeWiringTests(unittest.TestCase):
         # which intake never calls, so whitelisting it would let any consumer fetch any case's
         # document by UUID with no check at all.
         self.assertNotIn("get_case_document", tool_names)
+        # Nor analyze_case_video: it reads case videos by the same scope check.
+        self.assertNotIn("analyze_case_video", tool_names)
         self.assertEqual(cleaned, "my landlord won't fix the boiler")
         self.assertTrue(addendum)
 

@@ -42,7 +42,6 @@ dropped where the model rejects it).
 Not covered:
 
 - Image edits and audio transcription: Bedrock has no equivalent of those OpenAI endpoints.
-- Video analysis: its requests go to OpenAI directly, not through this fallback.
 - ilovelawyer-api's embeddings (`src/utils/embedding.ts`) call OpenAI only. During an outage new
   uploads aren't indexed, and the search that picks the most relevant excerpts of a case's
   documents fails. ilovelawyer-api then sends the case's document list without those excerpts
@@ -53,6 +52,18 @@ Not covered:
 - Capacity: when OpenAI runs out, all traffic moves to Bedrock at once. Bedrock's per-model quotas
   in ap-southeast-1 (Service Quotas console, tokens per minute with output tokens counted 10x)
   limit how much it can take; a Bedrock 429 is retried twice by the SDK, then raised.
+
+Video analysis (`video_analysis.py`) uses the same switch, but Bedrock's GPT-6.3 Astra takes text
+and images only and has no `video_read` tool. On the backup, a part's still frames are sent as
+images (`VIDEO_BEDROCK_FPS`, default 1 a second, at up to `VIDEO_BEDROCK_FRAME_SIZE`, default
+768x432), with the part's timed transcript, and the model may ask to see up to
+`VIDEO_BEDROCK_CLOSER_LOOKS` (3) stretches of up to `VIDEO_BEDROCK_CLOSER_LOOK_S` (20) seconds again
+at `VIDEO_BEDROCK_CLOSER_FPS` (2) a second. TwelveLabs Pegasus 1.5 (`VIDEO_PEGASUS_MODEL`, default
+`global.twelvelabs.pegasus-1-5-v1:0`, InvokeModel with the same Bedrock key) describes each part's
+sounds other than speech from a small copy of the part sent in the request (up to 25 MB as base64);
+`VIDEO_PEGASUS_ENABLED=false` turns that off. Its usage is reported as
+`bedrock/global.twelvelabs.pegasus-1-5-v1:0` with the seconds of video it read (`video_seconds`).
+A part made on the backup starts with a note saying so.
 
 In GitHub, `AWS_BEARER_TOKEN_BEDROCK` is a repository secret and the others are repository
 variables; `deploy.yml` writes them into the server's `.env`. Usage from fallback calls is

@@ -10,6 +10,9 @@ FALLBACK = "gpt-5.6-luna"
 OPENAI = frozenset({
     FALLBACK, "gpt-6-luna", "gpt-5.6-terra", "gpt-6.1-terra", "gpt-6-astra",
     "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol",
+    # The video model. Video analysis never reads this policy (video_analysis.VIDEO_MODEL is a
+    # hard constant); listing it lets ilovelawyer-admin approve it for chat like any other model.
+    "gpt-6.3-astra",
 })
 CATALOG = OPENAI | {"deepseek-chat", "deepseek-reasoner"}
 _lock = threading.Lock()
