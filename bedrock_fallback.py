@@ -38,6 +38,8 @@ Configuration (environment):
                                        time. Default 300. 0 = always try OpenAI first.
     BEDROCK_FALLBACK_ENABLED           Set to false to switch the fallback off without removing
                                        the key.
+    BEDROCK_FALLBACK_FORCE             For testing only: true sends every call straight to Bedrock,
+                                       as if OpenAI were out of credits. Default off.
 
 Not covered: image edits and audio transcription (Bedrock has no equivalent of those OpenAI
 endpoints) and the opt-in Decisions API prefetch. They fail as they do today when OpenAI is out of
@@ -243,9 +245,17 @@ def is_openai_client(client: Any) -> bool:
     return not any(host in url for host in _NOT_OPENAI_HOSTS)
 
 
+def forced() -> bool:
+    """BEDROCK_FALLBACK_FORCE: for testing, act as if OpenAI were out of credits."""
+    return (os.getenv("BEDROCK_FALLBACK_FORCE") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def should_skip_openai(client: Any) -> bool:
-    """True while OpenAI is known to be out of credits: go straight to Bedrock."""
-    return enabled() and is_openai_client(client) and time.monotonic() < _openai_out_until
+    """True while OpenAI is known to be out of credits (or BEDROCK_FALLBACK_FORCE is on): go
+    straight to Bedrock."""
+    if not (enabled() and is_openai_client(client)):
+        return False
+    return forced() or time.monotonic() < _openai_out_until
 
 
 def should_fall_back(client: Any, error: BaseException) -> bool:

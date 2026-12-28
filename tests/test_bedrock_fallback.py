@@ -79,7 +79,7 @@ class Base(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in ("BEDROCK_REGION", "BEDROCK_FALLBACK_MODEL", "BEDROCK_FALLBACK_MODEL_MAP",
                      "BEDROCK_FALLBACK_BASE_URL", "BEDROCK_FALLBACK_COOLDOWN_SECONDS",
-                     "BEDROCK_FALLBACK_ENABLED"):
+                     "BEDROCK_FALLBACK_ENABLED", "BEDROCK_FALLBACK_FORCE"):
             os.environ.pop(name, None)
         self.bedrock = Endpoint(result=lambda kw: completion("global.openai.gpt-6.2-astra", "from bedrock"))
         patcher = patch.object(bedrock_fallback, "get_client", return_value=openai_client(
@@ -181,6 +181,23 @@ class ChatCompletionsTests(Base):
         result = client.chat.completions.create(model="gpt-4o-mini", messages=[])
         self.assertEqual(result.model, "gpt-4o-mini")
         self.assertEqual((len(openai_endpoint.calls), len(self.bedrock.calls)), (2, 1))
+
+    def test_force_switch_sends_calls_straight_to_bedrock(self):
+        os.environ["BEDROCK_FALLBACK_FORCE"] = "true"
+        openai_endpoint = Endpoint(result=completion("gpt-4o-mini"))
+        client = llm_usage.UsageTrackingOpenAI(openai_client(openai_endpoint))
+        result = client.chat.completions.create(model="gpt-4o-mini", messages=[])
+        self.assertEqual(result.model, "bedrock/" + LUNA)
+        self.assertEqual(openai_endpoint.calls, [])
+
+    def test_force_switch_does_nothing_without_a_key(self):
+        os.environ["BEDROCK_FALLBACK_FORCE"] = "true"
+        os.environ.pop("AWS_BEARER_TOKEN_BEDROCK")
+        openai_endpoint = Endpoint(result=completion("gpt-4o-mini"))
+        client = llm_usage.UsageTrackingOpenAI(openai_client(openai_endpoint))
+        client.chat.completions.create(model="gpt-4o-mini", messages=[])
+        self.assertEqual(len(openai_endpoint.calls), 1)
+        self.assertEqual(self.bedrock.calls, [])
 
     def test_ordinary_rate_limit_is_not_redirected(self):
         client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[rate_limited()])))
