@@ -102,7 +102,7 @@ class TurnUsage:
                     row_key, {"model": key, "long_context": long_context,
                               "prompt_tokens": 0, "cached_input_tokens": 0,
                               "completion_tokens": 0, "total_tokens": 0, "calls": 0,
-                              "routing_mode": None, "decision_source": None})
+                              "video_seconds": 0.0, "routing_mode": None, "decision_source": None})
                 row["prompt_tokens"] += prompt
                 row["cached_input_tokens"] += cached
                 row["completion_tokens"] += completion
@@ -112,6 +112,26 @@ class TurnUsage:
                     row["routing_mode"] = routing_mode
                 if decision_source is not None:
                     row["decision_source"] = decision_source
+        except Exception:
+            pass
+
+    def add_video(self, model: str, video_seconds: float, output_tokens: int) -> None:
+        """Add one call to a model billed by seconds of video read plus output tokens (TwelveLabs
+        Pegasus on Bedrock, the video analysis backup's sound notes). Its by_model row carries
+        `video_seconds`, which ilovelawyer-api prices per second."""
+        try:
+            seconds = max(0.0, float(video_seconds or 0))
+            completion = _int(output_tokens)
+            with self._lock:
+                row = self._by_model.setdefault(
+                    model, {"model": model, "long_context": None,
+                            "prompt_tokens": 0, "cached_input_tokens": 0,
+                            "completion_tokens": 0, "total_tokens": 0, "calls": 0,
+                            "video_seconds": 0.0, "routing_mode": None, "decision_source": None})
+                row["completion_tokens"] += completion
+                row["total_tokens"] += completion
+                row["video_seconds"] = round(row.get("video_seconds", 0.0) + seconds, 3)
+                row["calls"] += 1
         except Exception:
             pass
 
@@ -129,9 +149,10 @@ class TurnUsage:
                     row_key, {"model": r["model"], "long_context": lc,
                               "prompt_tokens": 0, "cached_input_tokens": 0,
                               "completion_tokens": 0, "total_tokens": 0, "calls": 0,
-                              "routing_mode": None, "decision_source": None})
+                              "video_seconds": 0.0, "routing_mode": None, "decision_source": None})
                 for k in ("prompt_tokens", "cached_input_tokens", "completion_tokens", "total_tokens", "calls"):
                     mine[k] += r.get(k, 0)
+                mine["video_seconds"] = round(mine.get("video_seconds", 0.0) + (r.get("video_seconds") or 0.0), 3)
                 for k in ("routing_mode", "decision_source"):
                     if r.get(k) is not None:
                         mine[k] = r[k]
@@ -171,7 +192,8 @@ class TurnUsage:
                  "completion_tokens": r["completion_tokens"],
                  "total_tokens": r["total_tokens"], "calls": r["calls"],
                  "routing_mode": r.get("routing_mode"), "decision_source": r.get("decision_source"),
-                 **({"long_context": r["long_context"]} if r.get("long_context") is not None else {})}
+                 **({"long_context": r["long_context"]} if r.get("long_context") is not None else {}),
+                 **({"video_seconds": r["video_seconds"]} if r.get("video_seconds") else {})}
                 for r in by_model
             ],
         }

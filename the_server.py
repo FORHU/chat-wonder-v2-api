@@ -658,6 +658,10 @@ class VideoSegmentMedia(BaseModel):
     frame_count: int = 0
     fps: float = 2
     has_audio: bool = False
+    # For the Bedrock backup: the part's lines of the timed transcript, and its sound notes from an
+    # earlier backup run, each line starting with its [hh:mm:ss] in the full video.
+    timed_transcript: str = ""
+    sound_notes: Optional[str] = None
 
 class AnalyzeVideoSegmentRequest(BaseModel):
     media: VideoSegmentMedia
@@ -6704,10 +6708,11 @@ async def describe_image(request: DescribeImageRequest):
 @app.post("/api/legal/analyze-video-segment")
 async def analyze_video_segment(request: AnalyzeVideoSegmentRequest):
     """A factual timeline of one part of a case video (or an answer to `question` about it), by
-    gpt-6.3-astra reading the part's frames and sound through video_read in client mode. Called by
-    ilovelawyer-api's video-analysis worker, once per part. Always 200: {status: ok | retry_later |
-    permanent_failure, timeline, retry_after_s, error, model, usage, uncharged_usage?}. See
-    video_analysis.py."""
+    gpt-6.3-astra reading the part's frames and sound through video_read in client mode, or, while
+    OpenAI is out of credits, on the Bedrock backup (frames as images, the timed transcript and
+    Pegasus's sound notes). Called by ilovelawyer-api's video-analysis worker, once per part. Always
+    200: {status: ok | retry_later | permanent_failure, timeline, provider, sound?, sound_notes?,
+    retry_after_s, error, model, usage, uncharged_usage?}. See video_analysis.py."""
     session_id = request.session_id
     broadcast_trace("request", f"Video part {request.index + 1} — file: {request.filename or 'video'}", session_id,
         summary=f"Looking at part {request.index + 1} of the video '{request.filename or 'video'}'.")
@@ -6718,11 +6723,20 @@ async def analyze_video_segment(request: AnalyzeVideoSegmentRequest):
             return {"status": "permanent_failure", "error": "OPENAI_API_KEY is not set", "model": video_analysis.VIDEO_MODEL,
                     "usage": llm_usage.TurnUsage().to_dict()}
         client = make_openai_client(api_key=_context.openai_api_key)
-        return video_analysis.respond(
+        info: dict = {}
+        out = video_analysis.respond(
             lambda charged, uncharged: video_analysis.analyze_segment(
                 client, media, request.index, request.start_sec, request.end_sec, request.filename or "",
-                request.question, charged=charged, uncharged=uncharged),
+                request.question, charged=charged, uncharged=uncharged, info=info),
             "timeline", lambda: client)
+        # Which provider made the timeline, and for one made on the Bedrock backup, whether a
+        # second model described its sound and those notes, for ilovelawyer-api to keep with the part.
+        if out.get("status") == "ok":
+            out["provider"] = info.get("provider") or "openai"
+            if out["provider"] == "bedrock":
+                out["sound"] = bool(info.get("sound"))
+                out["sound_notes"] = info.get("sound_notes")
+        return out
 
     out = await asyncio.to_thread(video_analysis.run_once, request.idempotency_key, work)
     broadcast_trace("cognition", f"Video part {request.index + 1}: {out.get('status')}", session_id,

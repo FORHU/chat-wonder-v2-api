@@ -19,6 +19,22 @@ disk, and no video is decoded here.
 
 Requests are stateless at OpenAI (store=False), so case evidence isn't kept there between calls.
 
+The Bedrock backup (bedrock_fallback, PR 228): OpenAI first. When OpenAI answers that the account is
+out of credits, every video request goes to GPT-6.3 Astra on Amazon Bedrock instead, through the
+same switch the chat uses (and its 5-minute stay). Bedrock's model takes text and images only, and
+has no video_read tool, so on Bedrock:
+- a part's frames are chosen here (VIDEO_BEDROCK_FPS a second) and sent as images in the user
+  message, each after a text label with its [hh:mm:ss]; never inside a tool result;
+- the part's timed transcript (ilovelawyer-api, from Transcribe's word times) gives the speech;
+- TwelveLabs Pegasus 1.5 (InvokeModel, VIDEO_PEGASUS_MODEL) listens to a small copy of the part
+  and notes the other sounds with their times. The copy comes through a presigned link and is
+  sent in the request body, so Bedrock never reads the bucket;
+- after the first pass the model may ask to see up to VIDEO_BEDROCK_CLOSER_LOOKS moments again,
+  sent at VIDEO_BEDROCK_CLOSER_FPS a second in one more request;
+- the text steps (chapters, draft, check) are the same requests, on Bedrock's twin of the model.
+A part made on Bedrock starts with a note saying so, which the final analysis repeats under Gaps
+and limits. Usage is recorded as "bedrock/<model id>"; Pegasus's row carries video_seconds.
+
 Billing (what ilovelawyer-api records, see its chat-wonder-video.ts):
 - `usage` holds the calls the user is charged for; `uncharged_usage` holds only the calls made
   for an attempt whose output was empty or cut off and was retried. The two never overlap.
@@ -44,6 +60,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Optional
 
+import bedrock_fallback
 import llm_usage
 
 # A hard constant, like DECISIONS_MODEL in decisions_research.py: never resolved through
@@ -93,6 +110,31 @@ VIDEO_AUDIO_MIME = os.getenv("VIDEO_AUDIO_MIME") or "audio/mp4"
 _AUDIO_START_TOLERANCE_S = 0.5
 _HTTP_TIMEOUT_S = 30
 
+# The Bedrock backup (see the module docstring). Frames a second on the first pass, and the size
+# each is sent at (kept to the frame's shape, within this box): about 400 tokens a frame, so a
+# 4-minute part at 1 a second is about 96,000 tokens.
+VIDEO_BEDROCK_FPS = _env_float("VIDEO_BEDROCK_FPS", 1)
+VIDEO_BEDROCK_FRAME_SIZE = os.getenv("VIDEO_BEDROCK_FRAME_SIZE") or "768x432"
+# Moments the model may ask to see again after the first pass, how long each may be, and the
+# frame rate they are sent at (MediaConvert saves 2 a second, so 2 sends every saved frame).
+VIDEO_BEDROCK_CLOSER_LOOKS = _env_int("VIDEO_BEDROCK_CLOSER_LOOKS", 3)
+VIDEO_BEDROCK_CLOSER_LOOK_S = _env_float("VIDEO_BEDROCK_CLOSER_LOOK_S", 20)
+VIDEO_BEDROCK_CLOSER_FPS = _env_float("VIDEO_BEDROCK_CLOSER_FPS", 2)
+# The stretch looked at for a final-analysis second look, and for a chat question naming a time.
+VIDEO_BEDROCK_SECOND_LOOK_S = 20
+VIDEO_BEDROCK_CHAT_WINDOW_S = 30
+# TwelveLabs Pegasus 1.5's Global profile, reachable from ap-southeast-1 with the Bedrock API key.
+VIDEO_PEGASUS_MODEL = os.getenv("VIDEO_PEGASUS_MODEL") or "global.twelvelabs.pegasus-1-5-v1:0"
+VIDEO_PEGASUS_ENABLED = (os.getenv("VIDEO_PEGASUS_ENABLED") or "true").strip().lower() not in ("0", "false", "no", "off")
+# Pegasus takes a video in the request body up to 25 MB of base64.
+VIDEO_PEGASUS_MAX_B64_BYTES = 25 * 1024 * 1024
+VIDEO_PEGASUS_TIMEOUT_S = _env_float("VIDEO_PEGASUS_TIMEOUT_S", 120)
+# The first line of every part (or closer look) made on the backup.
+BACKUP_NOTE = ("(Made on the backup: from still frames, a timed transcript and a second model's "
+               "description of the sound, not from the video itself.)")
+BACKUP_NOTE_NO_SOUND = ("(Made on the backup: from still frames and a timed transcript, not from the "
+                        "video itself; no sound other than speech was described.)")
+
 _logger = logging.getLogger("video_analysis")
 
 
@@ -108,6 +150,10 @@ class RetryLater(Exception):
     def __init__(self, message: str, retry_after_s: Optional[float] = None):
         super().__init__(message)
         self.retry_after_s = retry_after_s
+
+
+class _SwitchToBedrock(Exception):
+    """OpenAI is out of credits (or the switch is forced): run this step on Bedrock instead."""
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +240,55 @@ def _jpeg_data_url(data: bytes, size: Optional[dict]) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
 
 
+def _box(spec: str) -> tuple[int, int]:
+    try:
+        w, h = (int(x) for x in spec.lower().split("x", 1))
+        return max(16, w), max(16, h)
+    except ValueError:
+        return 768, 432
+
+
+def _fit_data_url(data: bytes, box: tuple[int, int]) -> str:
+    """The frame as a JPEG data URL, scaled down to fit `box` with its shape kept."""
+    try:
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(data))
+        if img.width > box[0] or img.height > box[1]:
+            img = img.convert("RGB")
+            img.thumbnail(box)
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=85)
+            data = out.getvalue()
+    except Exception as e:  # keep the original frame rather than lose it
+        _logger.warning("video frame resize failed: %s", e)
+    return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+
+
+_LINE_TIME = re.compile(r"^\s*\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\.\d+)?\]")
+
+
+def lines_between(text: str, start_sec: float, rel_from: float, rel_to: float, max_chars: int = 20_000) -> str:
+    """The lines of `text` (each starting with its [hh:mm:ss] in the full video) that fall between
+    `rel_from` and `rel_to` seconds of a clip starting at `start_sec`, rewritten to the clip's own
+    time. A line a little before the range is kept, since a sentence can start before it."""
+    out: list[str] = []
+    size = 0
+    for line in (text or "").splitlines():
+        m = _LINE_TIME.match(line)
+        if not m:
+            continue
+        rel = _seconds(m) - start_sec
+        if rel < rel_from - 3 or rel > rel_to:
+            continue
+        rewritten = _BRACKET_TIME.sub(lambda t: f"[{clock(max(0.0, _seconds(t) - start_sec))}]", line.strip())
+        if size + len(rewritten) > max_chars:
+            break
+        out.append(rewritten)
+        size += len(rewritten) + 1
+    return "\n".join(out)
+
+
 class Clip:
     """One part of a video, as the model sees it: a source of its own, from 0 to its length.
     Times the model asks for are in the part's own seconds; the media route takes the full video's."""
@@ -206,11 +301,18 @@ class Clip:
         self.frame_count = int(media.get("frame_count") or 0)
         self.fps = float(media.get("fps") or 2)
         self.has_audio = bool(media.get("has_audio"))
+        # The part's lines of the timed transcript, and its sound notes from an earlier backup
+        # run, each line starting with its [hh:mm:ss] in the full video.
+        self.timed_transcript = str(media.get("timed_transcript") or "")
+        stored = media.get("sound_notes")
+        self.stored_sound_notes: Optional[str] = stored if isinstance(stored, str) else None
         self.video_id = f"seg-{self.segment_index}"
         self._fetch = fetch or fetch_media
         self._get_bytes = get_bytes or _http_get_bytes
         self._audio: Optional[bytes] = None
         self._size: Optional[tuple[int, int]] = None
+        self._sound_notes_done = False
+        self._sound_notes: Optional[str] = None
 
     @property
     def duration(self) -> float:
@@ -293,6 +395,46 @@ class Clip:
             return ("No frames were found in that range.", 0)
         return output, used
 
+    def frames(self, rel_from: float, rel_to: float, fps: float, exclude: tuple = ()) -> list[tuple[float, str]]:
+        """(time in the clip, JPEG data URL) for the saved frames between `rel_from` and `rel_to`,
+        `fps` a second, leaving out the times in `exclude`; for the Bedrock backup, which is sent
+        frames as images. Downloaded through the media route's presigned links, a few at a time."""
+        import concurrent.futures
+
+        rel_from = max(0.0, rel_from)
+        rel_to = min(self.duration, rel_to)
+        if rel_to <= rel_from:
+            return []
+        media = self._fetch(self.case_document_id, self.segment_index,
+                            self.start_sec + rel_from, self.start_sec + rel_to)
+        shown = set(round(float(t), 2) for t in exclude)
+        picked, last = [], None
+        for f in media.get("frames") or []:
+            t = round(float(f["atSec"]) - self.start_sec, 3)
+            if t < rel_from or t > rel_to:
+                continue
+            if last is not None and fps > 0 and t - last < 1.0 / fps - 1e-6:
+                continue
+            last = t
+            if round(t, 2) in shown:
+                continue
+            picked.append((t, f["url"]))
+        box = _box(VIDEO_BEDROCK_FRAME_SIZE)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            images = list(pool.map(lambda tu: _fit_data_url(self._get_bytes(tu[1]), box), picked))
+        return [(t, img) for (t, _), img in zip(picked, images)]
+
+    def sound_notes(self, charged, invoke: Callable[[dict], tuple] = None) -> Optional[str]:
+        """The part's sound notes, with times in the full video: stored ones from an earlier backup
+        run, else TwelveLabs Pegasus's, made once per part (charged to `charged`). None when there
+        are none to be had (no sound, no small copy, Pegasus off or failed)."""
+        if self.stored_sound_notes is not None:
+            return self.stored_sound_notes
+        if not self._sound_notes_done:
+            self._sound_notes_done = True
+            self._sound_notes = pegasus_sound_notes(self, charged, invoke)
+        return self._sound_notes
+
     def _load_audio(self, url: Optional[str]) -> None:
         if self._audio is None and url:
             try:
@@ -359,11 +501,35 @@ def _classify(err: Exception) -> Exception:
     return RetryLater(message)
 
 
+def _bedrock_create(create: Callable[..., dict], kwargs: dict) -> dict:
+    """One Responses request on Bedrock (PR 228's client, model map and retry with basic fields),
+    labelled "bedrock/<model id>" for the usage record."""
+    args = {**bedrock_fallback.responses_args(kwargs), "store": False}
+    bedrock = bedrock_fallback.get_client()
+    resp, model = bedrock_fallback.call_with_retry(lambda **kw: create(bedrock, **kw), args, responses=True)
+    resp["model"] = bedrock_fallback.label(model)
+    return resp
+
+
+def _create_any(client, create: Callable[..., dict], **kwargs) -> dict:
+    """OpenAI first; Bedrock while OpenAI is out of credits (bedrock_fallback's switch)."""
+    if bedrock_fallback.should_skip_openai(client):
+        return _bedrock_create(create, kwargs)
+    try:
+        return create(client, **kwargs)
+    except Exception as e:
+        if bedrock_fallback.should_fall_back(client, e):
+            return _bedrock_create(create, kwargs)
+        raise
+
+
 def _video_request(client, clip: Clip, instructions: str, prompt: str, turn, *, with_audio: bool = True,
                    create: Callable[..., dict] = None) -> str:
     """One request that reads one clip through video_read (client mode), answering every read the
     model asks for, until it gives its answer. Raises BadOutput on an empty or cut-off answer."""
     create = create or create_response
+    if bedrock_fallback.should_skip_openai(client):
+        raise _SwitchToBedrock()
     history: list = [{
         "role": "user",
         "content": [
@@ -387,6 +553,10 @@ def _video_request(client, clip: Clip, instructions: str, prompt: str, turn, *, 
         except (BadOutput, PermanentFailure, RetryLater):
             raise
         except Exception as e:
+            # Out of credits partway: the part starts again on Bedrock (a video_read conversation
+            # can't be carried over). What was spent on OpenAI stays recorded.
+            if bedrock_fallback.should_fall_back(client, e):
+                raise _SwitchToBedrock() from e
             if with_audio and "audio_too_large" in str(e):
                 return _video_request(client, clip, instructions, prompt, turn, with_audio=False, create=create)
             raise _classify(e) from e
@@ -427,9 +597,9 @@ def _text_request(client, instructions: str, prompt: str, turn, *, create: Calla
     """A text-only request (chapters, the draft, the timestamp check)."""
     create = create or create_response
     try:
-        resp = create(client, model=VIDEO_MODEL, instructions=instructions,
-                      input=[{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
-                      reasoning={"effort": VIDEO_REASONING_EFFORT}, store=False)
+        resp = _create_any(client, create, model=VIDEO_MODEL, instructions=instructions,
+                           input=[{"role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+                           reasoning={"effort": VIDEO_REASONING_EFFORT}, store=False)
     except (BadOutput, PermanentFailure, RetryLater):
         raise
     except Exception as e:
@@ -479,6 +649,306 @@ def with_retries(step: Callable[["llm_usage.TurnUsage"], Any], charged, uncharge
 
 
 # ---------------------------------------------------------------------------
+# The Bedrock backup: frames as images, the timed transcript, Pegasus for sound
+# ---------------------------------------------------------------------------
+
+_PEGASUS_PROMPT = (
+    "This video was uploaded as evidence in a legal case. Listen to its sound only. List every "
+    "sound that is not speech (for example a horn, a crash, braking, a bang, a door, footsteps, "
+    "an alarm, a siren, music, a dog) and every change in how people speak (shouting, crying, "
+    "screaming, whispering, a raised or calm voice), each with the second it starts and ends. "
+    "Do not transcribe what is said, do not identify anyone, and do not guess at what caused a "
+    "sound if it isn't clear: describe what is heard. If nothing but ordinary speech is heard, "
+    "return an empty list."
+)
+
+_PEGASUS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "sounds": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "start_sec": {"type": "number"},
+                    "end_sec": {"type": "number"},
+                    "kind": {"type": "string", "enum": ["sound", "voice", "music"]},
+                    "description": {"type": "string"},
+                },
+                "required": ["start_sec", "description"],
+            },
+        }
+    },
+    "required": ["sounds"],
+}
+
+
+def _bedrock_runtime_url() -> str:
+    """bedrock-runtime's own endpoint, from the same region (or base URL) as PR 228's client."""
+    return bedrock_fallback.base_url().rsplit("/openai/v1", 1)[0].rstrip("/")
+
+
+def _pegasus_invoke(body: dict) -> tuple[dict, dict]:
+    """InvokeModel on Pegasus with the Bedrock API key: (the answer, its response headers)."""
+    key = (os.getenv("AWS_BEARER_TOKEN_BEDROCK") or "").strip()
+    if not key:
+        raise PermanentFailure("AWS_BEARER_TOKEN_BEDROCK is not set")
+    url = f"{_bedrock_runtime_url()}/model/{urllib.parse.quote(VIDEO_PEGASUS_MODEL, safe='')}/invoke"
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers={
+        "Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=VIDEO_PEGASUS_TIMEOUT_S) as resp:
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+        return json.loads(resp.read().decode("utf-8")), headers
+
+
+def _number(obj: Any, name: str) -> Optional[float]:
+    """`name` in Pegasus's answer, at the top or one level down (includeMetering's fields)."""
+    if not isinstance(obj, dict):
+        return None
+    for holder in [obj] + [v for v in obj.values() if isinstance(v, dict)]:
+        try:
+            if holder.get(name) is not None:
+                return float(holder[name])
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def pegasus_sound_notes(clip: "Clip", charged, invoke: Callable[[dict], tuple] = None) -> Optional[str]:
+    """TwelveLabs Pegasus 1.5's notes on one part's sounds other than speech, one line each with
+    its [hh:mm:ss] in the full video ("" when it noted none), or None when it couldn't run. Sent
+    the part's small copy (MediaConvert's low-bitrate MP4, through a presigned link) in the
+    request body. Its usage is added to `charged` as one row: seconds of video and output tokens,
+    the two things Pegasus bills by."""
+    if not VIDEO_PEGASUS_ENABLED or not clip.has_audio:
+        return None
+    try:
+        media = clip._fetch(clip.case_document_id, clip.segment_index, clip.start_sec, clip.start_sec + 0.5)
+        url = media.get("smallVideoUrl")
+        if not url:
+            return None
+        encoded = base64.b64encode(clip._get_bytes(url)).decode("ascii")
+    except Exception as e:
+        _logger.warning("video sound notes: no small copy for part %s: %s", clip.segment_index, e)
+        return None
+    if len(encoded) > VIDEO_PEGASUS_MAX_B64_BYTES:
+        _logger.warning("video sound notes: part %s's small copy is %s bytes as base64, over Pegasus's limit",
+                        clip.segment_index, len(encoded))
+        return None
+    body = {
+        "analysis_mode": "general",
+        "inputPrompt": _PEGASUS_PROMPT,
+        "mediaSource": {"base64String": encoded},
+        "temperature": 0,
+        "maxOutputTokens": 4096,
+        "responseFormat": {"type": "json_schema", "jsonSchema": _PEGASUS_SCHEMA},
+        "includeMetering": True,
+    }
+    try:
+        answer, headers = (invoke or _pegasus_invoke)(body)
+    except Exception as e:
+        _logger.warning("video sound notes: Pegasus failed on part %s: %s", clip.segment_index, e)
+        return None
+    message = answer.get("message") if isinstance(answer, dict) else None
+    seconds = _number(answer, "inputVideoSecond")
+    tokens = _number(answer, "outputTokenCount")
+    if tokens is None:
+        try:
+            tokens = float(headers.get("x-amzn-bedrock-output-token-count"))
+        except (TypeError, ValueError):
+            tokens = (len(message or "") + 3) // 4
+    charged.add_video(bedrock_fallback.label(VIDEO_PEGASUS_MODEL),
+                      seconds if seconds is not None else clip.duration, int(tokens or 0))
+    parsed = _parse_json(message or "")
+    if not parsed or not isinstance(parsed.get("sounds"), list):
+        _logger.warning("video sound notes: Pegasus's answer for part %s was not the JSON asked for", clip.segment_index)
+        return None
+    lines = []
+    for item in parsed["sounds"]:
+        if not isinstance(item, dict) or not str(item.get("description") or "").strip():
+            continue
+        try:
+            start = max(0.0, float(item.get("start_sec")))
+        except (TypeError, ValueError):
+            continue
+        kind = item.get("kind") if item.get("kind") in ("sound", "voice", "music") else "sound"
+        end = item.get("end_sec")
+        until = ""
+        try:
+            if end is not None and float(end) > start + 0.5:
+                until = f" until [{clock(clip.start_sec + float(end))}]"
+        except (TypeError, ValueError):
+            pass
+        lines.append(f"[{clock(clip.start_sec + start)}]{until} ({kind}) {str(item['description']).strip()}")
+    if answer.get("stopReason") == "length":
+        lines.append("(The sound notes were cut off here.)")
+    return "\n".join(lines)
+
+
+_BEDROCK_SOURCES = (
+    "You can't watch this clip as a video here. Instead you are given its still frames, each after "
+    "a label with its [hh:mm:ss] in the clip; a transcript of what is said, with times and speaker "
+    "labels; and notes on the other sounds, made by a second model that listened to the clip. "
+    "Treat the frames as what is seen. Treat the transcript and sound notes as what is heard, and "
+    "say so when you rely on them (\"the sound notes report a bang at [00:01:12]\"). Never claim to "
+    "have seen what happens between two frames."
+)
+
+
+def frame_label(t: float) -> str:
+    """[hh:mm:ss] for a frame, with tenths when it falls between whole seconds ([00:01:12.5])."""
+    whole = int(t)
+    tenths = int(round((t - whole) * 10))
+    if tenths >= 10:
+        whole, tenths = whole + 1, 0
+    return f"[{clock(whole)}{'.' + str(tenths) if tenths else ''}]"
+
+
+def _frames_content(intro: str, frames: list[tuple[float, str]], tail: str) -> list[dict]:
+    content: list[dict] = [{"type": "input_text", "text": intro}]
+    for t, url in frames:
+        content.append({"type": "input_text", "text": frame_label(t)})
+        content.append({"type": "input_image", "image_url": url, "detail": "auto"})
+    content.append({"type": "input_text", "text": tail})
+    return content
+
+
+def _bedrock_frames_request(client, instructions: str, content: list[dict], turn,
+                            create: Callable[..., dict] = None) -> str:
+    """One request on Bedrock with frames as images in the user message (never in a tool result)."""
+    create = create or create_response
+    try:
+        resp = _bedrock_create(create, dict(
+            model=VIDEO_MODEL, instructions=instructions, input=[{"role": "user", "content": content}],
+            reasoning={"effort": VIDEO_REASONING_EFFORT}, store=False))
+    except (BadOutput, PermanentFailure, RetryLater):
+        raise
+    except Exception as e:
+        raise _classify(e) from e
+    _record(turn, resp)
+    if resp.get("status") == "incomplete":
+        raise BadOutput("The model's answer was cut off")
+    text = _output_text(resp)
+    if not text:
+        raise BadOutput("The model gave an empty answer")
+    return text
+
+
+def _heard(clip: "Clip", notes: Optional[str], rel_from: float, rel_to: float) -> str:
+    transcript = lines_between(clip.timed_transcript, clip.start_sec, rel_from, rel_to)
+    sounds = lines_between(notes or "", clip.start_sec, rel_from, rel_to) if notes else ""
+    return ("Transcript of what is said (times in this clip):\n" + (transcript or "(no speech in this stretch)") +
+            "\n\nSound notes (times in this clip):\n" +
+            (sounds or ("(no sounds other than speech were noted)" if notes is not None else
+                        "(not available: describe only what is seen and said)")))
+
+
+def _closer_looks(parsed: dict, duration: float) -> list[tuple[float, float, str]]:
+    looks = []
+    for item in parsed.get("closer_looks") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            start = max(0.0, float(item.get("start_seconds")))
+            end = min(duration, float(item.get("end_seconds")))
+        except (TypeError, ValueError):
+            continue
+        if end <= start:
+            continue
+        end = min(end, start + VIDEO_BEDROCK_CLOSER_LOOK_S)
+        looks.append((start, end, str(item.get("why") or "").strip()))
+        if len(looks) >= VIDEO_BEDROCK_CLOSER_LOOKS:
+            break
+    return looks
+
+
+def _bedrock_timeline(client, clip: "Clip", prompt: str, turn, charged, *,
+                      create: Callable[..., dict] = None, invoke: Callable[[dict], tuple] = None,
+                      info: Optional[dict] = None) -> str:
+    """A part's timeline on Bedrock: Pegasus's sound notes, the frames at VIDEO_BEDROCK_FPS with
+    the timed transcript, then a closer look at the moments the model asks for."""
+    notes = clip.sound_notes(charged, invoke)
+    if info is not None:
+        info.update(sound=notes is not None, sound_notes=notes)
+    frames = clip.frames(0, clip.duration, VIDEO_BEDROCK_FPS)
+    if not frames:
+        raise PermanentFailure("No frames were found for this part")
+    per_second = f"{VIDEO_BEDROCK_FPS:g}"
+    first = _bedrock_frames_request(client, _EVIDENCE_RULES + " " + _BEDROCK_SOURCES, _frames_content(
+        f"{prompt}\n\nThe frames below are {per_second} a second, covering the whole clip.",
+        frames,
+        _heard(clip, notes, 0, clip.duration) + "\n\n"
+        "Answer with one JSON object only: {\"timeline\": \"<the timeline, one line per event, each "
+        "starting with its [hh:mm:ss]>\", \"closer_looks\": [{\"start_seconds\": <seconds in the clip>, "
+        "\"end_seconds\": <seconds>, \"why\": \"<what to check>\"}]}. In closer_looks, list up to "
+        f"{VIDEO_BEDROCK_CLOSER_LOOKS} stretches of at most {VIDEO_BEDROCK_CLOSER_LOOK_S:g} seconds "
+        "where these frames are too far apart to be sure what happened (fast movement, a moment "
+        "between two frames); you will be shown every saved frame there. Use [] if none."), turn, create)
+    parsed = _parse_json(first)
+    if not parsed or not isinstance(parsed.get("timeline"), str) or not parsed["timeline"].strip():
+        raise BadOutput("The timeline was not the JSON asked for")
+    timeline = parsed["timeline"].strip()
+    looks = _closer_looks(parsed, clip.duration)
+    shown = tuple(t for t, _ in frames)
+    extra: list[tuple[float, str]] = []
+    heard = []
+    for start, end, why in looks:
+        got = clip.frames(start, end, VIDEO_BEDROCK_CLOSER_FPS, exclude=shown + tuple(t for t, _ in extra))
+        if got:
+            extra.extend(got)
+            heard.append(f"From [{clock(start)}] to [{clock(end)}] ({why or 'a closer look'}):\n" + _heard(clip, notes, start, end))
+    if extra:
+        extra.sort(key=lambda f: f[0])
+        timeline = _bedrock_frames_request(client, _EVIDENCE_RULES + " " + _BEDROCK_SOURCES, _frames_content(
+            f"{prompt}\n\nYour first timeline of this clip, made from one frame a second, is below. "
+            "You asked to look more closely at some stretches; the frames that fall between the ones "
+            "you saw there follow it.\n\nFirst timeline:\n" + timeline,
+            extra,
+            "\n\n".join(heard) + "\n\nWrite the whole timeline again, corrected with what these frames "
+            "show, in the same form: one line per event, each starting with its [hh:mm:ss]. Answer with "
+            "the timeline only."), turn, create)
+    return f"{BACKUP_NOTE if notes is not None else BACKUP_NOTE_NO_SOUND}\n\n{timeline}"
+
+
+def _time_in(question: str, clip: "Clip") -> Optional[float]:
+    """The first time a question names that falls in the clip, in the clip's own seconds. Times in a
+    question are the full video's."""
+    for m in _TIME_IN_QUESTION.finditer(question or ""):
+        at = int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        if clip.start_sec <= at <= clip.end_sec:
+            return at - clip.start_sec
+    return None
+
+
+def _bedrock_look(client, clip: "Clip", prompt: str, turn, *, center: Optional[float], window_s: float,
+                  create: Callable[..., dict] = None) -> str:
+    """A question about a clip on Bedrock: `window_s` around `center` at every saved frame, or the
+    whole clip at VIDEO_BEDROCK_FPS when no time is given. Uses the part's stored sound notes;
+    Pegasus isn't called for a question."""
+    notes = clip.stored_sound_notes
+    if center is None:
+        rel_from, rel_to, fps = 0.0, clip.duration, VIDEO_BEDROCK_FPS
+    else:
+        rel_from, rel_to, fps = max(0.0, center - window_s / 2), min(clip.duration, center + window_s / 2), VIDEO_BEDROCK_CLOSER_FPS
+    frames = clip.frames(rel_from, rel_to, fps)
+    if not frames:
+        raise PermanentFailure("No frames were found for this part")
+    answer = _bedrock_frames_request(client, _EVIDENCE_RULES + " " + _BEDROCK_SOURCES, _frames_content(
+        f"{prompt}\n\nThe frames below run from [{clock(rel_from)}] to [{clock(rel_to)}] of this clip, "
+        f"{fps:g} a second.", frames, _heard(clip, notes, rel_from, rel_to)), turn, create)
+    return f"{BACKUP_NOTE if notes is not None else BACKUP_NOTE_NO_SOUND}\n\n{answer}"
+
+
+def _look(client, clip: "Clip", prompt: str, turn, *, center: Optional[float], window_s: float,
+          create: Callable[..., dict] = None) -> str:
+    """A question about a clip: video_read on OpenAI, frames on Bedrock when OpenAI is out of credits."""
+    try:
+        return _video_request(client, clip, _EVIDENCE_RULES, prompt, turn, create=create)
+    except _SwitchToBedrock:
+        return _bedrock_look(client, clip, prompt, turn, center=center, window_s=window_s, create=create)
+
+
+# ---------------------------------------------------------------------------
 # Prompts
 # ---------------------------------------------------------------------------
 
@@ -517,7 +987,10 @@ _FINAL_RULES = (
     "You are writing the analysis of a video uploaded as evidence in a legal case, from the "
     "timelines of its parts (made by looking at the video), its transcript, and the case's details. "
     "Be strictly factual: never identify anyone, never guess at intent, fault or guilt, and never "
-    "offer legal conclusions. Times are [hh:mm:ss] in the full video."
+    "offer legal conclusions. Times are [hh:mm:ss] in the full video. A part whose timeline starts "
+    "\"(Made on the backup\" was made from still frames, a timed transcript and (when it says so) a "
+    "second model's description of the sound, not from the video itself: name those parts under "
+    "Gaps and limits, and treat sounds in them as described, not heard."
 )
 
 
@@ -528,15 +1001,33 @@ _FINAL_RULES = (
 def analyze_segment(client, media: dict, index: int, start_sec: float, end_sec: float, filename: str = "",
                     question: Optional[str] = None, *, charged=None, uncharged=None,
                     create: Callable[..., dict] = None, sleep: Optional[Callable[[float], None]] = None,
-                    budget_s: Optional[float] = None, max_attempts: Optional[int] = None) -> str:
+                    budget_s: Optional[float] = None, max_attempts: Optional[int] = None,
+                    info: Optional[dict] = None, invoke: Callable[[dict], tuple] = None) -> str:
     """A factual timeline of one part (or an answer to `question` about it), with every [hh:mm:ss]
-    moved to the full video's time."""
+    moved to the full video's time. OpenAI's video_read first; the Bedrock backup when OpenAI is out
+    of credits (the whole part again, on Bedrock, if that happens partway). `info`, when given, is
+    filled with provider ("openai" | "bedrock") and, for a backup timeline, sound (whether Pegasus's
+    notes were used) and sound_notes (to keep with the part, times in the full video)."""
     charged = charged if charged is not None else llm_usage.current()
     uncharged = uncharged if uncharged is not None else llm_usage.TurnUsage()
+    info = info if info is not None else {}
     clip = Clip(media)
     prompt = segment_prompt(filename, index, start_sec, end_sec, question)
-    text = with_retries(lambda turn: _video_request(client, clip, _EVIDENCE_RULES, prompt, turn, create=create),
-                        charged, uncharged, sleep=sleep, budget_s=budget_s, max_attempts=max_attempts)
+
+    def step(turn):
+        try:
+            text = _video_request(client, clip, _EVIDENCE_RULES, prompt, turn, create=create)
+            info["provider"] = "openai"
+            return text
+        except _SwitchToBedrock:
+            pass
+        info["provider"] = "bedrock"
+        if question:
+            center = _time_in(question, clip)
+            return _bedrock_look(client, clip, prompt, turn, center=center, window_s=VIDEO_BEDROCK_CHAT_WINDOW_S, create=create)
+        return _bedrock_timeline(client, clip, prompt, turn, charged, create=create, invoke=invoke, info=info)
+
+    text = with_retries(step, charged, uncharged, sleep=sleep, budget_s=budget_s, max_attempts=max_attempts)
     return shift_timestamps(text, clip.start_sec)
 
 
@@ -629,7 +1120,8 @@ def final_analysis(client, timelines: list[dict], transcript: str, case_context:
         clip = Clip(media)
         prompt = segment_prompt(filename, int(media["segment_index"]), float(media["start_sec"]), float(media["end_sec"]), question)
         try:
-            note = step(lambda turn, c=clip, p=prompt: _video_request(client, c, _EVIDENCE_RULES, p, turn, create=create))
+            note = step(lambda turn, c=clip, p=prompt, r=rel: _look(
+                client, c, p, turn, center=r, window_s=VIDEO_BEDROCK_SECOND_LOOK_S, create=create))
             looks.append(f"At [{clock(at)}]: {shift_timestamps(note, float(media['start_sec']))}")
         except RetryLater:
             # The check below marks what couldn't be looked at again as unconfirmed.
