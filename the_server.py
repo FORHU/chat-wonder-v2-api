@@ -4083,6 +4083,90 @@ def _confidence_sources(persona: str, state) -> list:
     return sources
 
 
+#: legal_kr Confidence view: how long the one labelling call may take (seconds), and how long the
+#: socket handler waits for the whole Korean payload. It runs alongside the other post-__END__
+#: extras, and ilovelawyer-api waits at most 60s after __END__ for all of them.
+KR_CONFIDENCE_LABEL_TIMEOUT_S = float(os.getenv("CONFIDENCE_KR_TIMEOUT_S", "20") or 20)
+KR_CONFIDENCE_WAIT_S = KR_CONFIDENCE_LABEL_TIMEOUT_S + 5
+
+
+def _confidence_payload_model(persona: str) -> str:
+    """The model label on a confidence payload: the chat model that wrote the answer."""
+    if persona in ("legal", "legal_uk", "legal_kr"):
+        suffix = "UK" if persona == "legal_uk" else ("KR" if persona == "legal_kr" else "PH")
+        return os.getenv(f"LEGAL_CHAT_MODEL_{suffix}") or "gpt-5.6-luna"
+    return os.getenv("INTAKE_CHAT_MODEL") or "gpt-5.6-luna"
+
+
+def _kr_source_kind(text: str) -> str:
+    """statute | decision | other, from a Korean Law MCP text blob's own field labels."""
+    if "법령명:" in text or re.search(r"(?m)^\s*제\d+조(?:의\d+)?\s*\(", text):
+        return "statute"
+    if any(k in text for k in ("사건번호", "판시사항", "판결요지", "선고일")):
+        return "decision"
+    return "other"
+
+
+def _confidence_sources_kr(state) -> list:
+    """legal_kr sources for confidence.korean_provenance_spans: every pooled Korean Law MCP result
+    (its own text, which keeps the statute's line structure for the labelling prompt) plus the
+    case's exhibits, each with its display title and kind."""
+    out = []
+    for r in (getattr(state, "last_search_legal_results", None) or []):
+        if not isinstance(r, dict):
+            continue
+        raw = r.get("text")
+        text = raw if isinstance(raw, str) and raw.strip() else collect_tool_result_text_corpus([_strip_non_source_fields(r)])
+        if not text or not text.strip():
+            continue
+        out.append(confidence.KrSource(title=str(r.get("title") or "").strip(), text=text, kind=_kr_source_kind(text)))
+    for t in exhibit_texts(state):
+        if isinstance(t, str) and t.strip():
+            out.append(confidence.KrSource(title="Case document", text=t, kind="other"))
+    return out
+
+
+def _kr_confidence_labeller(state):
+    """The one model call legal_kr's Confidence view makes per turn: gpt-5.6-luna on low effort by
+    default (CONFIDENCE_KR_MODEL), through the one sanctioned Responses API wrapper (store=False
+    forced, usage recorded), the same way _attribution_judge calls its judge. A lawyer-tier
+    override (tier_routing) wins, as everywhere else. None when the session has no client."""
+    client = getattr(state, "openai_client", None)
+    if client is None:
+        return None
+    model = tier_routing.selected("legal_kr") or os.getenv("CONFIDENCE_KR_MODEL") or "gpt-5.6-luna"
+
+    def label(system: str, user: str) -> str:
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        if tier_routing.active() and model_registry.is_deepseek_model(model):
+            result = tier_routing.text_completion(client, model=model, messages=messages)
+            return result.choices[0].message.content or ""
+        result = legal_responses_chain.create_response(
+            client,
+            model=model,
+            input=messages,
+            reasoning={"effort": "low"},
+            timeout=KR_CONFIDENCE_LABEL_TIMEOUT_S,
+        )
+        return getattr(result, "output_text", "") or ""
+
+    return label
+
+
+def _build_kr_confidence_payload(final_text: str, state, tokens=None):
+    """legal_kr's confidence payload, or None when the labelling failed (fail open: no payload
+    rather than a turn painted UNSOURCED). Citation spans carry `kr:` ref keys that
+    ilovelawyer-api maps to KR Library links. Unlike PH/UK, provenance spans that contain a
+    citation are kept: the citation span is matched by its ref, the sentence by its text."""
+    spans = confidence.korean_provenance_spans(final_text, _confidence_sources_kr(state), _kr_confidence_labeller(state))
+    if spans is None:
+        return None
+    citations = confidence.kr_citation_spans(final_text, getattr(state, "last_search_legal_results", None) or [])
+    return confidence.build_payload(
+        "legal_kr", _confidence_payload_model("legal_kr"), citations + spans, tokens=tokens, checked=True,
+    )
+
+
 def _legal_model_override(persona: str, state=None, query: str = "", session_id: str = None):
     """Legal answers use a stronger model, not the default persona config.
 
@@ -5947,7 +6031,23 @@ async def chat_stream(websocket: WebSocket):
                 # text the reader actually received. Isolated in its own try/except, same
                 # reasoning as above — a telemetry failure must never look like a failed turn to
                 # ilovelawyer-api.
-                if confidence.confidence_enabled() and persona in ("legal", "legal_uk", "legal_kr", *INTAKE_PERSONAS) and full_response:
+                kr_confidence_task = None
+                if confidence.confidence_enabled() and persona == "legal_kr" and full_response:
+                    # Korean: one labelling model call, so it runs alongside the other extras
+                    # below and is collected after them (see _build_kr_confidence_payload).
+                    t_kc = time.time()
+                    kr_confidence_task = asyncio.create_task(
+                        asyncio.wait_for(
+                            asyncio.to_thread(
+                                _build_kr_confidence_payload,
+                                final_text,
+                                state,
+                                confidence.entropy_payload(getattr(state, "confidence_tokens", None) or []),
+                            ),
+                            timeout=KR_CONFIDENCE_WAIT_S,
+                        )
+                    )
+                elif confidence.confidence_enabled() and persona in ("legal", "legal_uk", *INTAKE_PERSONAS) and full_response:
                     # confidence.provenance_spans classifies every sentence by FORMULA (lexical
                     # overlap against the sources actually available this turn), not a judge
                     # call — see confidence.py's module docstring for why this replaced two
@@ -5958,7 +6058,7 @@ async def chat_stream(websocket: WebSocket):
                     try:
                         _sources = _confidence_sources(persona, state)
                         _spans = confidence.provenance_spans(final_text, _sources)
-                        if persona in ("legal", "legal_uk", "legal_kr"):
+                        if persona in ("legal", "legal_uk"):
                             _quoted = confidence.quoted_citation_spans(final_text, state.last_search_legal_results)
                             # An href-resolved citation link is a more precise QUOTED signal
                             # than the formula's own lexical-overlap read of the same text, so
@@ -5967,9 +6067,7 @@ async def chat_stream(websocket: WebSocket):
                                 s for s in _spans
                                 if not any(s.quote in q.quote or q.quote in s.quote for q in _quoted)
                             ]
-                            _conf_model = os.getenv(f"LEGAL_CHAT_MODEL_{'UK' if persona == 'legal_uk' else 'PH'}") or "gpt-5.6-luna"
-                        else:
-                            _conf_model = os.getenv("INTAKE_CHAT_MODEL") or "gpt-5.6-luna"
+                        _conf_model = _confidence_payload_model(persona)
                         _conf_tokens = confidence.entropy_payload(getattr(state, "confidence_tokens", None) or [])
                         _conf_payload = confidence.build_payload(
                             persona, _conf_model, _spans, tokens=_conf_tokens, checked=True,
@@ -6063,6 +6161,17 @@ async def chat_stream(websocket: WebSocket):
                                 await websocket.send_text(f"[MINDMAP_DATA]{json.dumps(mind_map)}")
                         except Exception as map_err:
                             logging.warning("/chat-stream [%s] mind map not delivered: %s", persona, map_err)
+                if kr_confidence_task is not None:
+                    try:
+                        _kr_payload = await kr_confidence_task
+                        logging.info("legal_kr confidence spans (wall, alongside other extras) %.2fs", time.time() - t_kc)
+                        if _kr_payload is not None:
+                            await websocket.send_text(confidence.to_frame(_kr_payload))
+                    except Exception as e:
+                        logging.warning(
+                            "/chat-stream [%s] confidence spans failed after %.2fs session=%s (answer already delivered): %s",
+                            persona, time.time() - _ws_t_start, session_id, e,
+                        )
                 # Before usage and [DONE]: ilovelawyer-api stops collecting the trace right after the
                 # turn, so the last translated reasoning-pane steps must already be out.
                 await asyncio.to_thread(flush_trace_locale, session_id)
