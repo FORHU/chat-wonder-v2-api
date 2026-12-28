@@ -342,6 +342,16 @@ class ClientTests(unittest.TestCase):
                              "https://bedrock-runtime.ap-southeast-1.amazonaws.com/openai/v1/")
             self.assertIs(bedrock_fallback.get_client(), client)
 
+    def test_client_sends_no_openai_organization_or_project_to_bedrock(self):
+        bedrock_fallback.reset()
+        env = {"AWS_BEARER_TOKEN_BEDROCK": "abc", "BEDROCK_REGION": "",
+               "OPENAI_ORG_ID": "org-openai", "OPENAI_PROJECT_ID": "proj_openai"}
+        with patch.dict(os.environ, env):
+            headers = bedrock_fallback.get_client().default_headers
+            self.assertNotIn("OpenAI-Organization", {k for k, v in headers.items() if isinstance(v, str)})
+            self.assertNotIn("OpenAI-Project", {k for k, v in headers.items() if isinstance(v, str)})
+            self.assertEqual(headers["Authorization"], "Bearer abc")
+
     def test_no_key_no_client(self):
         bedrock_fallback.reset()
         with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": ""}):

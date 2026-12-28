@@ -193,8 +193,15 @@ def get_client():
         if _client is None or _client_key != key:
             from openai import OpenAI
 
-            _client = OpenAI(api_key=key[0], base_url=key[1])
+            client = OpenAI(api_key=key[0], base_url=key[1])
+            # The SDK fills these from OPENAI_ORG_ID / OPENAI_PROJECT_ID, which belong to the
+            # OpenAI account. Sent to Bedrock as OpenAI-Organization / OpenAI-Project headers,
+            # they name an organization and project Bedrock doesn't have, so leave them off.
+            client.organization = None
+            client.project = None
+            _client = client
             _client_key = key
+            log.info("Bedrock fallback client for %s, API key ending %s", key[1], key[0][-4:])
         return _client
 
 
