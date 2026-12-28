@@ -536,6 +536,9 @@ def analyze_case_video(case_document_id: str, question: str) -> dict:
     filename = data.get("name") or ""
     results = []
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(picked)))
+    # One deadline for the chat's wait and for the closer looks themselves: a look that misses it
+    # stops making requests, rather than run on after the turn's usage was reported.
+    deadline = time.monotonic() + video_analysis.VIDEO_CHAT_TIMEOUT_S
     try:
         futures = {}
         for idx in picked:
@@ -547,8 +550,7 @@ def analyze_case_video(case_document_id: str, question: str) -> dict:
             # that the chat would then be charged for. A miss falls back to the stored timeline.
             futures[idx] = pool.submit(ctx.run, video_analysis.analyze_segment, client, seg["media"], idx,
                                        seg["startSec"], seg["endSec"], filename, question,
-                                       budget_s=video_analysis.VIDEO_CHAT_TIMEOUT_S, max_attempts=1)
-        deadline = time.monotonic() + video_analysis.VIDEO_CHAT_TIMEOUT_S
+                                       budget_s=video_analysis.VIDEO_CHAT_TIMEOUT_S, max_attempts=1, deadline=deadline)
         for idx in picked:
             seg = by_index[idx]
             part = {"part": idx + 1, "from": video_analysis.clock(seg["startSec"]), "to": video_analysis.clock(seg["endSec"]),

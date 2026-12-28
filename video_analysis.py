@@ -40,13 +40,15 @@ Billing (what ilovelawyer-api records, see its chat-wonder-video.ts):
   for an attempt whose output was empty or cut off and was retried. The two never overlap.
 - Each request is added with long_context set, so a call whose own input passed 272,000 tokens
   is priced at the long-context rate and every other call at the standard rate.
-- A request answered from an earlier result (the same idempotency_key) makes no calls and
-  reports no usage.
+- A request answered from an earlier result (the same idempotency_key) makes no calls; it
+  reports the usage of the calls that made the result, with replayed set, and ilovelawyer-api
+  records each call once.
 """
 
 from __future__ import annotations
 
 import base64
+import contextvars
 import io
 import json
 import logging
@@ -56,6 +58,7 @@ import re
 import threading
 import time
 import urllib.error
+import uuid
 import urllib.parse
 import urllib.request
 from typing import Any, Callable, Optional
@@ -96,6 +99,12 @@ VIDEO_RETRY_MAX_S = _env_float("VIDEO_RETRY_MAX_S", 240)
 VIDEO_READ_MAX_FRAMES_PER_CALL = _env_int("VIDEO_READ_MAX_FRAMES_PER_CALL", 720)
 # Round trips (model asks to read, we answer) in one request before the model is asked to finish.
 VIDEO_MAX_READ_ROUNDS = _env_int("VIDEO_MAX_READ_ROUNDS", 16)
+# Every round sends the whole conversation again, frames included, so the input grows with each
+# read. Once one request's input reaches the first, or all of the part's requests together reach
+# the second, the model gets no more frames and is asked to finish: the first keeps each request
+# under the 272,000-token long-context line, the second keeps the part near its estimate.
+VIDEO_READ_MAX_REQUEST_INPUT_TOKENS = _env_int("VIDEO_READ_MAX_REQUEST_INPUT_TOKENS", 240_000)
+VIDEO_READ_MAX_TOTAL_INPUT_TOKENS = _env_int("VIDEO_READ_MAX_TOTAL_INPUT_TOKENS", 600_000)
 VIDEO_REASONING_EFFORT = os.getenv("VIDEO_REASONING_EFFORT") or "medium"
 # Key moments the final analysis looks at again.
 VIDEO_FINAL_SECOND_LOOKS = _env_int("VIDEO_FINAL_SECOND_LOOKS", 5)
@@ -455,8 +464,22 @@ def _get(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
+# When the answer is needed by (time.monotonic()): set by analyze_segment for a chat turn's closer
+# look, so no request runs past the time the chat waits for (its usage would land on a turn
+# already reported, and never be charged).
+_DEADLINE: "contextvars.ContextVar[Optional[float]]" = contextvars.ContextVar("video_deadline", default=None)
+
+
 def create_response(client, **kwargs) -> dict:
-    """One Responses API request, as plain JSON (the SDK may not know video_read's item types)."""
+    """One Responses API request, as plain JSON (the SDK may not know video_read's item types).
+    Under a deadline (_DEADLINE), the request may take only the time left, and none is made once
+    it has passed."""
+    deadline = _DEADLINE.get()
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RetryLater("The time for this answer ran out")
+        kwargs.setdefault("timeout", left)
     raw = client.responses.with_raw_response.create(**kwargs)
     return raw.http_response.json() if hasattr(raw, "http_response") else json.loads(raw.text)
 
@@ -538,6 +561,7 @@ def _video_request(client, clip: Clip, instructions: str, prompt: str, turn, *, 
         ],
     }]
     frames_left = VIDEO_READ_MAX_FRAMES_PER_CALL
+    total_in = 0
     for round_no in range(VIDEO_MAX_READ_ROUNDS + 2):
         try:
             resp = create(
@@ -561,6 +585,8 @@ def _video_request(client, clip: Clip, instructions: str, prompt: str, turn, *, 
                 return _video_request(client, clip, instructions, prompt, turn, with_audio=False, create=create)
             raise _classify(e) from e
         _record(turn, resp)
+        last_in = int(((resp.get("usage") or {}).get("input_tokens")) or 0)
+        total_in += last_in
         outputs = resp.get("output") or []
         calls = [o for o in outputs if isinstance(o, dict) and o.get("type", "").endswith("_call")
                  and o.get("execution") == "client" and o.get("type") != "function_call"]
@@ -573,7 +599,8 @@ def _video_request(client, clip: Clip, instructions: str, prompt: str, turn, *, 
             return text
         # Stateless: the full response output goes back in, followed by our results.
         history.extend(outputs)
-        out_of_rounds = round_no >= VIDEO_MAX_READ_ROUNDS
+        out_of_rounds = (round_no >= VIDEO_MAX_READ_ROUNDS or last_in >= VIDEO_READ_MAX_REQUEST_INPUT_TOKENS
+                         or total_in >= VIDEO_READ_MAX_TOTAL_INPUT_TOKENS)
         for call in calls:
             kind = call.get("type")
             if kind == "video_read_call":
@@ -632,14 +659,21 @@ def with_retries(step: Callable[["llm_usage.TurnUsage"], Any], charged, uncharge
             return value
         except BadOutput as e:
             uncharged.merge(turn)
-            last, wait = e, 1.0
+            last, wait, floor = e, 1.0, 0.0
         except RetryLater as e:
             charged.merge(turn)
             last, wait = e, e.retry_after_s or min(60.0, 2.0 ** attempt)
+            # A wait the provider gave (retry-after) is a floor: never come back early.
+            floor = e.retry_after_s or 0.0
         except PermanentFailure:
             charged.merge(turn)
             raise
-        wait = wait * (0.75 + random.random() / 2)
+        except Exception:
+            # Anything else (an expired frame link, a picture that won't decode): the calls this
+            # attempt already made were paid for, so they are counted before the error goes on.
+            charged.merge(turn)
+            raise
+        wait = max(floor, wait * (0.75 + random.random() / 2))
         if attempt == attempts or clock_fn() - started + wait > budget:
             break
         _logger.warning("video analysis retry %s/%s in %.1fs: %s", attempt, attempts, wait, last)
@@ -910,6 +944,17 @@ def _bedrock_timeline(client, clip: "Clip", prompt: str, turn, charged, *,
     return f"{BACKUP_NOTE if notes is not None else BACKUP_NOTE_NO_SOUND}\n\n{timeline}"
 
 
+def question_in_clip_time(question: str, start_sec: float, end_sec: float) -> str:
+    """The question with each time it names (the full video's, as the lawyer sees it) followed by
+    the same moment in the clip's own time, or a note that it falls outside the clip."""
+    def clip_time(m: "re.Match") -> str:
+        at = int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        if start_sec <= at <= end_sec:
+            return f"{m.group(0)} of the full video ([{clock(at - start_sec)}] in this clip)"
+        return f"{m.group(0)} of the full video (outside this clip)"
+    return _TIME_IN_QUESTION.sub(clip_time, question or "")
+
+
 def _time_in(question: str, clip: "Clip") -> Optional[float]:
     """The first time a question names that falls in the clip, in the clip's own seconds. Times in a
     question are the full video's."""
@@ -1002,7 +1047,8 @@ def analyze_segment(client, media: dict, index: int, start_sec: float, end_sec: 
                     question: Optional[str] = None, *, charged=None, uncharged=None,
                     create: Callable[..., dict] = None, sleep: Optional[Callable[[float], None]] = None,
                     budget_s: Optional[float] = None, max_attempts: Optional[int] = None,
-                    info: Optional[dict] = None, invoke: Callable[[dict], tuple] = None) -> str:
+                    info: Optional[dict] = None, invoke: Callable[[dict], tuple] = None,
+                    deadline: Optional[float] = None) -> str:
     """A factual timeline of one part (or an answer to `question` about it), with every [hh:mm:ss]
     moved to the full video's time. OpenAI's video_read first; the Bedrock backup when OpenAI is out
     of credits (the whole part again, on Bedrock, if that happens partway). `info`, when given, is
@@ -1012,7 +1058,9 @@ def analyze_segment(client, media: dict, index: int, start_sec: float, end_sec: 
     uncharged = uncharged if uncharged is not None else llm_usage.TurnUsage()
     info = info if info is not None else {}
     clip = Clip(media)
-    prompt = segment_prompt(filename, index, start_sec, end_sec, question)
+    # A lawyer's question names times in the full video; the model reads the clip from its own
+    # start, so each time is given in the clip's time too.
+    prompt = segment_prompt(filename, index, start_sec, end_sec, question_in_clip_time(question, clip.start_sec, clip.end_sec) if question else None)
 
     def step(turn):
         try:
@@ -1027,7 +1075,11 @@ def analyze_segment(client, media: dict, index: int, start_sec: float, end_sec: 
             return _bedrock_look(client, clip, prompt, turn, center=center, window_s=VIDEO_BEDROCK_CHAT_WINDOW_S, create=create)
         return _bedrock_timeline(client, clip, prompt, turn, charged, create=create, invoke=invoke, info=info)
 
-    text = with_retries(step, charged, uncharged, sleep=sleep, budget_s=budget_s, max_attempts=max_attempts)
+    token = _DEADLINE.set(deadline)
+    try:
+        text = with_retries(step, charged, uncharged, sleep=sleep, budget_s=budget_s, max_attempts=max_attempts)
+    finally:
+        _DEADLINE.reset(token)
     return shift_timestamps(text, clip.start_sec)
 
 
@@ -1106,7 +1158,11 @@ def final_analysis(client, timelines: list[dict], transcript: str, case_context:
     draft = step(draft_step)
     media_by_index = {int(m["segment_index"]): m for m in segments_media or []}
     looks = []
-    for moment in (draft.get("key_moments") or [])[:VIDEO_FINAL_SECOND_LOOKS]:
+    moments = draft.get("key_moments") if isinstance(draft.get("key_moments"), list) else []
+    for moment in moments[:VIDEO_FINAL_SECOND_LOOKS]:
+        # The model's own list: a bare number or anything else that isn't an object is skipped.
+        if not isinstance(moment, dict):
+            continue
         try:
             at = float(moment.get("at_sec"))
         except (TypeError, ValueError):
@@ -1123,8 +1179,9 @@ def final_analysis(client, timelines: list[dict], transcript: str, case_context:
             note = step(lambda turn, c=clip, p=prompt, r=rel: _look(
                 client, c, p, turn, center=r, window_s=VIDEO_BEDROCK_SECOND_LOOK_S, create=create))
             looks.append(f"At [{clock(at)}]: {shift_timestamps(note, float(media['start_sec']))}")
-        except RetryLater:
-            # The check below marks what couldn't be looked at again as unconfirmed.
+        except (RetryLater, PermanentFailure):
+            # One part that can't be looked at again (busy, or its frames gone) doesn't lose the
+            # draft: the check below marks what couldn't be looked at again as unconfirmed.
             looks.append(f"At [{clock(at)}]: the closer look did not finish.")
 
     def check_step(turn):
@@ -1186,8 +1243,10 @@ _done_lock = threading.Lock()
 
 
 def run_once(key: Optional[str], work: Callable[[], dict], wait_s: float = 900) -> dict:
-    """Runs `work` once per idempotency key. A repeat of a finished request gets its result back
-    with no usage (no calls were made for it); a repeat of one still running waits for it."""
+    """Runs `work` once per idempotency key. A repeat of a finished request gets its result back,
+    with the usage of the calls that made it and replayed set (no calls are made for it), so
+    ilovelawyer-api can record a call whose first answer never reached it, once (it records each
+    call's rows under the key); a repeat of one still running waits for it."""
     if not key:
         return work()
     now = time.time()
@@ -1208,7 +1267,9 @@ def run_once(key: Optional[str], work: Callable[[], dict], wait_s: float = 900) 
         return {"status": "retry_later", "retry_after_s": 60, "error": "The same request is still running",
                 "model": VIDEO_MODEL, "usage": llm_usage.TurnUsage().to_dict()}
     try:
-        result = work()
+        # One id per run of the work, kept with a stored result: a replay carries the id of the run
+        # that made it, so ilovelawyer-api records that run's usage once, and every new run apart.
+        result = {**work(), "call_id": uuid.uuid4().hex}
         if result.get("status") == "ok":
             with _done_lock:
                 _done[key] = (time.time() + _DONE_TTL_S, result)
@@ -1220,9 +1281,7 @@ def run_once(key: Optional[str], work: Callable[[], dict], wait_s: float = 900) 
 
 
 def _replayed(result: dict) -> dict:
-    out = {k: v for k, v in result.items() if k not in ("usage", "uncharged_usage")}
-    out["usage"] = llm_usage.TurnUsage().to_dict()
-    return out
+    return {**result, "replayed": True}
 
 
 def respond(work: Callable[[Any, Any], Any], key: str, client_factory: Callable[[], Any]) -> dict:

@@ -287,7 +287,11 @@ class OnceTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(again["timeline"], "t")
         self.assertEqual(first["usage"]["call_count"], 1)
-        self.assertEqual(again["usage"]["call_count"], 0)
+        self.assertNotIn("replayed", first)
+        # The repeat brings back the first answer's usage, marked as a replay: ilovelawyer-api
+        # records each call once by its key, so a first answer that never reached it is still charged.
+        self.assertEqual(again["usage"]["call_count"], 1)
+        self.assertTrue(again["replayed"])
 
     def test_a_failed_request_is_not_kept(self):
         va.run_once("job-1:failed", lambda: {"status": "retry_later"})
