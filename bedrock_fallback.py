@@ -40,9 +40,6 @@ Configuration (environment):
                                        the key.
     BEDROCK_FALLBACK_FORCE             For testing only: true sends every call straight to Bedrock,
                                        as if OpenAI were out of credits. Default off.
-    BEDROCK_FALLBACK_BLOCKED_TENANTS   Comma-separated tenants whose calls never go to Bedrock.
-                                       Default KR,UK (global profiles may be served from any
-                                       Region); "none" lets every tenant use it.
 
 Not covered: image edits and audio transcription (Bedrock has no equivalent of those OpenAI
 endpoints) and the opt-in Decisions API prefetch. They fail as they do today when OpenAI is out of
@@ -148,31 +145,6 @@ def enabled() -> bool:
     if switch in ("0", "false", "no", "off"):
         return False
     return bool(_key())
-
-
-# Tenants whose requests never go to Bedrock. The fallback uses global cross-Region profiles
-# (global.openai.*), which AWS may serve from any Region, so KR and UK are left out by default,
-# as model_registry already does for DeepSeek. Their calls fail on OpenAI's error as before.
-DEFAULT_BLOCKED_TENANTS = "KR,UK"
-
-
-def _blocked_tenants() -> frozenset:
-    """BEDROCK_FALLBACK_BLOCKED_TENANTS, comma-separated. Unset or empty (as deploy.yml writes an
-    unset variable) means DEFAULT_BLOCKED_TENANTS; "none" lets every tenant use Bedrock."""
-    raw = (os.getenv("BEDROCK_FALLBACK_BLOCKED_TENANTS") or "").strip() or DEFAULT_BLOCKED_TENANTS
-    if raw.lower() == "none":
-        return frozenset()
-    return frozenset(t.strip().upper() for t in raw.split(",") if t.strip())
-
-
-def tenant_allowed() -> bool:
-    """False when this request's signed tenant is in BEDROCK_FALLBACK_BLOCKED_TENANTS."""
-    try:
-        from routing_overrides import current_routing_tenant
-        tenant = current_routing_tenant()
-    except Exception:  # pragma: no cover - routing_overrides missing only in stripped-down tests
-        tenant = None
-    return not tenant or tenant.strip().upper() not in _blocked_tenants()
 
 
 def _model_map() -> dict:
@@ -292,24 +264,20 @@ def forced() -> bool:
 def should_skip_openai(client: Any) -> bool:
     """True while OpenAI is known to be out of credits (or BEDROCK_FALLBACK_FORCE is on): go
     straight to Bedrock."""
-    if not (enabled() and is_openai_client(client) and tenant_allowed()):
+    if not (enabled() and is_openai_client(client)):
         return False
     return forced() or time.monotonic() < _openai_out_until
 
 
 def should_fall_back(client: Any, error: BaseException) -> bool:
-    """True when `error` from `client` means OpenAI is out of credits, Bedrock is set up and this
-    request's tenant may use it. Starts the cooldown as a side effect, also for a blocked tenant's
-    request, since the account is out of credits for every tenant."""
+    """True when `error` from `client` means OpenAI is out of credits and Bedrock is set up.
+    Starts the cooldown as a side effect."""
     global _openai_out_until
     if not (enabled() and is_openai_client(client) and is_out_of_credits(error)):
         return False
     seconds = _cooldown_seconds()
     if seconds > 0:
         _openai_out_until = time.monotonic() + seconds
-    if not tenant_allowed():
-        log.warning("[bedrock-fallback] OpenAI reports no credits left; this tenant does not use Bedrock")
-        return False
     log.warning("[bedrock-fallback] OpenAI reports no credits left; using Bedrock%s",
                 f" for the next {int(seconds)}s" if seconds > 0 else "")
     return True

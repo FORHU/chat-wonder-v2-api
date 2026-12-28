@@ -24,7 +24,6 @@ language; image edits and audio transcription are not. Code:
 | `BEDROCK_FALLBACK_COOLDOWN_SECONDS` | `300` | After an out-of-credits error, skip OpenAI for this long. `0` = always try OpenAI first. |
 | `BEDROCK_FALLBACK_ENABLED` | on | `false` switches the fallback off without removing the key. |
 | `BEDROCK_FALLBACK_FORCE` | off | Testing only: `true` sends every call to Bedrock as if OpenAI were out of credits. |
-| `BEDROCK_FALLBACK_BLOCKED_TENANTS` | `KR,UK` | Tenants whose calls never go to Bedrock, because the `global.openai.*` profiles may be served from any AWS Region. Their calls fail on OpenAI's error as before. `none` lets every tenant use Bedrock. |
 
 Each model falls back to its own match on Bedrock (`BUILTIN_MODEL_MAP` in `bedrock_fallback.py`):
 

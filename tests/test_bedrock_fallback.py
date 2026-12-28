@@ -79,8 +79,7 @@ class Base(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in ("BEDROCK_REGION", "BEDROCK_FALLBACK_MODEL", "BEDROCK_FALLBACK_MODEL_MAP",
                      "BEDROCK_FALLBACK_BASE_URL", "BEDROCK_FALLBACK_COOLDOWN_SECONDS",
-                     "BEDROCK_FALLBACK_ENABLED", "BEDROCK_FALLBACK_FORCE",
-                     "BEDROCK_FALLBACK_BLOCKED_TENANTS"):
+                     "BEDROCK_FALLBACK_ENABLED", "BEDROCK_FALLBACK_FORCE"):
             os.environ.pop(name, None)
         self.bedrock = Endpoint(result=lambda kw: completion("global.openai.gpt-6.2-astra", "from bedrock"))
         patcher = patch.object(bedrock_fallback, "get_client", return_value=openai_client(
@@ -296,57 +295,6 @@ class ChatCompletionsTests(Base):
         client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
         client.chat.completions.create(model="gpt-6-sol", messages=[], reasoning_effort="high")
         self.assertEqual(self.bedrock.calls[0]["reasoning_effort"], "high")
-
-
-class TenantTests(Base):
-    def setUp(self):
-        super().setUp()
-        import routing_overrides
-        self.tenant = routing_overrides._TENANT
-
-    def _as(self, tenant):
-        token = self.tenant.set(tenant)
-        self.addCleanup(self.tenant.reset, token)
-
-    def test_kr_requests_never_go_to_bedrock(self):
-        self._as("KR")
-        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
-        with self.assertRaises(openai.RateLimitError):
-            client.chat.completions.create(model="gpt-5.6-luna", messages=[])
-        self.assertEqual(self.bedrock.calls, [])
-
-    def test_uk_requests_never_go_to_bedrock_even_when_forced(self):
-        self._as("UK")
-        with patch.dict(os.environ, {"BEDROCK_FALLBACK_FORCE": "true"}):
-            openai_endpoint = Endpoint(result=completion("gpt-5.6-luna"))
-            client = llm_usage.UsageTrackingOpenAI(openai_client(openai_endpoint))
-            client.chat.completions.create(model="gpt-5.6-luna", messages=[])
-        self.assertEqual(len(openai_endpoint.calls), 1)
-        self.assertEqual(self.bedrock.calls, [])
-
-    def test_a_kr_outage_still_sends_ph_to_bedrock(self):
-        self._as("KR")
-        kr = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
-        with self.assertRaises(openai.RateLimitError):
-            kr.chat.completions.create(model="gpt-5.6-luna", messages=[])
-        self._as("PH")
-        openai_endpoint = Endpoint(result=completion("gpt-5.6-luna"))
-        llm_usage.UsageTrackingOpenAI(openai_client(openai_endpoint)).chat.completions.create(
-            model="gpt-5.6-luna", messages=[])
-        self.assertEqual(openai_endpoint.calls, [])  # cooldown: straight to Bedrock
-        self.assertEqual(self.bedrock.calls[0]["model"], LUNA)
-
-    def test_an_empty_setting_keeps_the_default(self):
-        self._as("KR")
-        with patch.dict(os.environ, {"BEDROCK_FALLBACK_BLOCKED_TENANTS": ""}):
-            self.assertFalse(bedrock_fallback.tenant_allowed())
-
-    def test_the_blocked_tenants_can_be_changed(self):
-        self._as("KR")
-        with patch.dict(os.environ, {"BEDROCK_FALLBACK_BLOCKED_TENANTS": "none"}):
-            client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
-            client.chat.completions.create(model="gpt-5.6-luna", messages=[])
-        self.assertEqual(self.bedrock.calls[0]["model"], LUNA)
 
 
 class ResponsesApiTests(Base):
