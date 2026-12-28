@@ -40,6 +40,9 @@ Configuration (environment):
                                        the key.
     BEDROCK_FALLBACK_FORCE             For testing only: true sends every call straight to Bedrock,
                                        as if OpenAI were out of credits. Default off.
+    BEDROCK_FALLBACK_BLOCKED_TENANTS   Comma-separated tenants whose calls never go to Bedrock.
+                                       Default KR,UK (global profiles may be served from any
+                                       Region); "none" lets every tenant use it.
 
 Not covered: image edits and audio transcription (Bedrock has no equivalent of those OpenAI
 endpoints) and the opt-in Decisions API prefetch. They fail as they do today when OpenAI is out of
@@ -104,10 +107,14 @@ _DROP_ALWAYS = (
     "logprobs", "top_logprobs", "seed", "n",
 )
 # What is kept for the one retry after Bedrock rejects a request as malformed (HTTP 400).
+# reasoning_effort stays: model_registry.shape_chat_args sets it to "none" for models that 400
+# on Chat Completions with tools when it is absent. store stays so every Responses attempt keeps
+# store=False (legal_responses_chain.create_response).
 _MINIMAL_CHAT_KEYS = ("model", "messages", "tools", "tool_choice", "stream", "stream_options",
-                      "max_completion_tokens", "max_tokens", "response_format", "timeout")
+                      "max_completion_tokens", "max_tokens", "response_format", "reasoning_effort",
+                      "timeout")
 _MINIMAL_RESPONSES_KEYS = ("model", "input", "instructions", "tools", "tool_choice", "stream",
-                           "max_output_tokens", "text", "timeout")
+                           "max_output_tokens", "text", "store", "timeout")
 
 _lock = threading.Lock()
 _client = None
@@ -141,6 +148,31 @@ def enabled() -> bool:
     if switch in ("0", "false", "no", "off"):
         return False
     return bool(_key())
+
+
+# Tenants whose requests never go to Bedrock. The fallback uses global cross-Region profiles
+# (global.openai.*), which AWS may serve from any Region, so KR and UK are left out by default,
+# as model_registry already does for DeepSeek. Their calls fail on OpenAI's error as before.
+DEFAULT_BLOCKED_TENANTS = "KR,UK"
+
+
+def _blocked_tenants() -> frozenset:
+    """BEDROCK_FALLBACK_BLOCKED_TENANTS, comma-separated. Unset or empty (as deploy.yml writes an
+    unset variable) means DEFAULT_BLOCKED_TENANTS; "none" lets every tenant use Bedrock."""
+    raw = (os.getenv("BEDROCK_FALLBACK_BLOCKED_TENANTS") or "").strip() or DEFAULT_BLOCKED_TENANTS
+    if raw.lower() == "none":
+        return frozenset()
+    return frozenset(t.strip().upper() for t in raw.split(",") if t.strip())
+
+
+def tenant_allowed() -> bool:
+    """False when this request's signed tenant is in BEDROCK_FALLBACK_BLOCKED_TENANTS."""
+    try:
+        from routing_overrides import current_routing_tenant
+        tenant = current_routing_tenant()
+    except Exception:  # pragma: no cover - routing_overrides missing only in stripped-down tests
+        tenant = None
+    return not tenant or tenant.strip().upper() not in _blocked_tenants()
 
 
 def _model_map() -> dict:
@@ -260,20 +292,24 @@ def forced() -> bool:
 def should_skip_openai(client: Any) -> bool:
     """True while OpenAI is known to be out of credits (or BEDROCK_FALLBACK_FORCE is on): go
     straight to Bedrock."""
-    if not (enabled() and is_openai_client(client)):
+    if not (enabled() and is_openai_client(client) and tenant_allowed()):
         return False
     return forced() or time.monotonic() < _openai_out_until
 
 
 def should_fall_back(client: Any, error: BaseException) -> bool:
-    """True when `error` from `client` means OpenAI is out of credits and Bedrock is set up.
-    Starts the cooldown as a side effect."""
+    """True when `error` from `client` means OpenAI is out of credits, Bedrock is set up and this
+    request's tenant may use it. Starts the cooldown as a side effect, also for a blocked tenant's
+    request, since the account is out of credits for every tenant."""
     global _openai_out_until
     if not (enabled() and is_openai_client(client) and is_out_of_credits(error)):
         return False
     seconds = _cooldown_seconds()
     if seconds > 0:
         _openai_out_until = time.monotonic() + seconds
+    if not tenant_allowed():
+        log.warning("[bedrock-fallback] OpenAI reports no credits left; this tenant does not use Bedrock")
+        return False
     log.warning("[bedrock-fallback] OpenAI reports no credits left; using Bedrock%s",
                 f" for the next {int(seconds)}s" if seconds > 0 else "")
     return True
@@ -289,10 +325,39 @@ def _shape(openai_args: dict) -> dict:
     return args
 
 
+_PROFILE_PREFIX = re.compile(r"^(?:[a-z-]+\.)?openai\.")
+
+
+def openai_name(bedrock_model_id: str) -> str:
+    """"global.openai.gpt-5.6-terra" -> "gpt-5.6-terra", the name model_registry knows."""
+    return _PROFILE_PREFIX.sub("", (bedrock_model_id or "").strip().lower())
+
+
+def _shape_for_model(args: dict) -> dict:
+    """model_registry.shape_chat_args for the Bedrock model's OpenAI name: max_tokens becomes
+    max_completion_tokens, temperature goes, and reasoning_effort="none" is set with tools, as the
+    model needs."""
+    import model_registry
+    return model_registry.shape_chat_args(openai_name(args.get("model")), args)
+
+
 def chat_args(openai_args: dict) -> dict:
     """OpenAI Chat Completions kwargs -> the same call for Bedrock. stream_options is passed on
-    as given: llm_usage only swallows the trailing usage-only chunk when it asked for one."""
-    return _shape(openai_args)
+    as given: llm_usage only swallows the trailing usage-only chunk when it asked for one.
+    A call from an older model with no twin on Bedrock (gpt-4o, gpt-4.1, gpt-3.5) did no
+    reasoning, so it gets reasoning_effort="none": its small max_tokens budgets are then spent on
+    the answer, not on reasoning."""
+    import model_registry
+    args = _shape(openai_args)
+    asked = _SNAPSHOT_DATE.sub("", (openai_args.get("model") or "").strip().lower())
+    legacy = asked in BUILTIN_MODEL_MAP and asked not in _TWINS
+    # A model that rejects "none" with tools attached (model_registry's
+    # tools_require_responses_api_unconditionally) is left to its own default.
+    refuses_none = args.get("tools") and model_registry.model_spec(
+        openai_name(args["model"])).tools_require_responses_api_unconditionally
+    if legacy and "reasoning_effort" not in args and not refuses_none:
+        args["reasoning_effort"] = "none"
+    return _shape_for_model(args)
 
 
 def responses_args(openai_args: dict) -> dict:
@@ -319,7 +384,8 @@ def call_with_retry(create, args: dict, *, responses: bool):
     if minimal != args:
         attempts.append(minimal)
     if args.get("model") != default_model():
-        attempts.append({**minimal, "model": default_model()})
+        retry = {**minimal, "model": default_model()}
+        attempts.append(retry if responses else _shape_for_model(retry))
     for number, attempt in enumerate(attempts, 1):
         try:
             return create(**attempt), attempt.get("model")

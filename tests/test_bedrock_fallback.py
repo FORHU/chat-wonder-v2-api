@@ -79,7 +79,8 @@ class Base(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in ("BEDROCK_REGION", "BEDROCK_FALLBACK_MODEL", "BEDROCK_FALLBACK_MODEL_MAP",
                      "BEDROCK_FALLBACK_BASE_URL", "BEDROCK_FALLBACK_COOLDOWN_SECONDS",
-                     "BEDROCK_FALLBACK_ENABLED", "BEDROCK_FALLBACK_FORCE"):
+                     "BEDROCK_FALLBACK_ENABLED", "BEDROCK_FALLBACK_FORCE",
+                     "BEDROCK_FALLBACK_BLOCKED_TENANTS"):
             os.environ.pop(name, None)
         self.bedrock = Endpoint(result=lambda kw: completion("global.openai.gpt-6.2-astra", "from bedrock"))
         patcher = patch.object(bedrock_fallback, "get_client", return_value=openai_client(
@@ -248,8 +249,9 @@ class ChatCompletionsTests(Base):
         result = client.chat.completions.create(model="gpt-5.6-terra", messages=[], reasoning_effort="none",
                                                 parallel_tool_calls=False)
         self.assertEqual(result.choices[0].message.content, "from bedrock")
-        self.assertIn("reasoning_effort", self.bedrock.calls[0])
-        self.assertNotIn("reasoning_effort", self.bedrock.calls[1])
+        # reasoning_effort is kept on the retry: some models 400 on tools without it.
+        self.assertEqual(self.bedrock.calls[1]["reasoning_effort"], "none")
+        self.assertIn("parallel_tool_calls", self.bedrock.calls[0])
         self.assertNotIn("parallel_tool_calls", self.bedrock.calls[1])
 
     def test_a_refused_twin_is_retried_on_the_default_model(self):
@@ -265,8 +267,86 @@ class ChatCompletionsTests(Base):
         self.bedrock.errors = [access_denied(), access_denied(), access_denied()]
         client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
         with self.assertRaises(openai.PermissionDeniedError):
-            client.chat.completions.create(model="gpt-6-sol", messages=[], reasoning_effort="low")
+            client.chat.completions.create(model="gpt-6-sol", messages=[], reasoning_effort="low",
+                                           parallel_tool_calls=False)
         self.assertEqual(len(self.bedrock.calls), 3)
+
+    def test_an_older_model_is_shaped_for_its_bedrock_stand_in(self):
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        client.chat.completions.create(model="gpt-4o-mini", messages=[], max_tokens=40, temperature=0.2,
+                                       tools=tools)
+        sent = self.bedrock.calls[0]
+        self.assertEqual(len(self.bedrock.calls), 1)
+        self.assertEqual(sent["model"], LUNA)
+        self.assertEqual(sent["max_completion_tokens"], 40)
+        self.assertNotIn("max_tokens", sent)
+        self.assertNotIn("temperature", sent)
+        self.assertEqual(sent["reasoning_effort"], "none")
+        self.assertEqual(sent["tools"], tools)
+
+    def test_an_older_model_without_tools_does_no_reasoning(self):
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        client.chat.completions.create(model="gpt-4o", messages=[], max_tokens=40)
+        sent = self.bedrock.calls[0]
+        self.assertEqual(sent["model"], "global.openai.gpt-5.6-terra")
+        self.assertEqual(sent["reasoning_effort"], "none")
+
+    def test_a_twin_keeps_its_own_reasoning_effort(self):
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        client.chat.completions.create(model="gpt-6-sol", messages=[], reasoning_effort="high")
+        self.assertEqual(self.bedrock.calls[0]["reasoning_effort"], "high")
+
+
+class TenantTests(Base):
+    def setUp(self):
+        super().setUp()
+        import routing_overrides
+        self.tenant = routing_overrides._TENANT
+
+    def _as(self, tenant):
+        token = self.tenant.set(tenant)
+        self.addCleanup(self.tenant.reset, token)
+
+    def test_kr_requests_never_go_to_bedrock(self):
+        self._as("KR")
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        with self.assertRaises(openai.RateLimitError):
+            client.chat.completions.create(model="gpt-5.6-luna", messages=[])
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_uk_requests_never_go_to_bedrock_even_when_forced(self):
+        self._as("UK")
+        with patch.dict(os.environ, {"BEDROCK_FALLBACK_FORCE": "true"}):
+            openai_endpoint = Endpoint(result=completion("gpt-5.6-luna"))
+            client = llm_usage.UsageTrackingOpenAI(openai_client(openai_endpoint))
+            client.chat.completions.create(model="gpt-5.6-luna", messages=[])
+        self.assertEqual(len(openai_endpoint.calls), 1)
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_a_kr_outage_still_sends_ph_to_bedrock(self):
+        self._as("KR")
+        kr = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        with self.assertRaises(openai.RateLimitError):
+            kr.chat.completions.create(model="gpt-5.6-luna", messages=[])
+        self._as("PH")
+        openai_endpoint = Endpoint(result=completion("gpt-5.6-luna"))
+        llm_usage.UsageTrackingOpenAI(openai_client(openai_endpoint)).chat.completions.create(
+            model="gpt-5.6-luna", messages=[])
+        self.assertEqual(openai_endpoint.calls, [])  # cooldown: straight to Bedrock
+        self.assertEqual(self.bedrock.calls[0]["model"], LUNA)
+
+    def test_an_empty_setting_keeps_the_default(self):
+        self._as("KR")
+        with patch.dict(os.environ, {"BEDROCK_FALLBACK_BLOCKED_TENANTS": ""}):
+            self.assertFalse(bedrock_fallback.tenant_allowed())
+
+    def test_the_blocked_tenants_can_be_changed(self):
+        self._as("KR")
+        with patch.dict(os.environ, {"BEDROCK_FALLBACK_BLOCKED_TENANTS": "none"}):
+            client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+            client.chat.completions.create(model="gpt-5.6-luna", messages=[])
+        self.assertEqual(self.bedrock.calls[0]["model"], LUNA)
 
 
 class ResponsesApiTests(Base):
@@ -298,6 +378,17 @@ class ResponsesApiTests(Base):
         self.assertEqual(result.output_text, "judge says ok")
         self.assertEqual(result.model, "bedrock/global.openai.gpt-6.1-terra")
         self.assertEqual(self.bedrock.calls[0]["timeout"], 90)
+
+    def test_every_bedrock_attempt_keeps_store_off(self):
+        self.bedrock.errors = [bad_request(), bad_request()]
+        self.bedrock.result = lambda kw: NS(model=kw["model"], output_text="ok",
+                                            usage=NS(input_tokens=1, output_tokens=1))
+        client = openai_client(Endpoint(errors=[out_of_credits()]))
+        create_response(client, model="gpt-6-sol", input=[], reasoning={"effort": "low"},
+                        parallel_tool_calls=False)
+        self.assertEqual(len(self.bedrock.calls), 3)
+        for call in self.bedrock.calls:
+            self.assertIs(call["store"], False)
 
     def test_openai_is_used_when_it_has_credits(self):
         openai_endpoint = Endpoint(result=NS(model="gpt-5.6-terra", output_text="openai",
