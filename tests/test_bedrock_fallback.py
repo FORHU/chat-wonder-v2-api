@@ -291,6 +291,27 @@ class ResponsesApiTests(Base):
         self.assertEqual(self.bedrock.calls, [])
 
 
+class TraceTranslationTests(Base):
+    def test_trace_summaries_are_translated_on_bedrock_when_openai_is_out(self):
+        import trace_locale
+        self.bedrock.result = lambda kw: completion(kw["model"], '{"translations": ["가"]}')
+        client = openai_client(Endpoint(errors=[out_of_credits()]))
+        translate = trace_locale.make_openai_translator(lambda: "gpt-5.6-luna")
+        self.assertEqual(translate(["Searching"], "Korean", client), ["가"])
+        sent = self.bedrock.calls[0]
+        self.assertEqual(sent["model"], LUNA)
+        self.assertEqual(sent["response_format"], {"type": "json_object"})
+        self.assertNotIn("temperature", sent)
+
+    def test_other_translation_errors_still_raise(self):
+        import trace_locale
+        client = openai_client(Endpoint(errors=[rate_limited()]))
+        translate = trace_locale.make_openai_translator(lambda: "gpt-5.6-luna")
+        with self.assertRaises(openai.RateLimitError):
+            translate(["Searching"], "Korean", client)
+        self.assertEqual(self.bedrock.calls, [])
+
+
 class ClientTests(unittest.TestCase):
     def tearDown(self):
         bedrock_fallback.reset()

@@ -10,7 +10,8 @@
 When OpenAI answers a chat call with HTTP 429 `insufficient_quota` (the account has no credits
 left), chat-wonder sends the same call to an OpenAI model on Amazon Bedrock instead. Ordinary
 rate limits are not redirected. Chat Completions and Responses API calls are both covered,
-streaming and tool calls included; image edits and audio transcription are not. Code:
+streaming and tool calls included, and so is the reasoning pane's translation into the reader's
+language; image edits and audio transcription are not. Code:
 `bedrock_fallback.py`, hooked into `llm_usage.py` and `legal_responses_chain.create_response`.
 
 | Variable | Default | Meaning |

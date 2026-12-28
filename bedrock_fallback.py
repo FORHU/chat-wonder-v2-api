@@ -17,7 +17,8 @@ older OpenAI models that Bedrock does not carry fall back to the nearest one it 
 
 Hooked in at the two places every OpenAI chat call already goes through:
 llm_usage._CompletionsProxy.create (Chat Completions) and legal_responses_chain.create_response
-(Responses API).
+(Responses API), plus trace_locale's translation of the reasoning pane, which calls the raw SDK
+client and so bypasses the first.
 
 Configuration (environment):
 
