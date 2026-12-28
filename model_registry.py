@@ -231,6 +231,16 @@ _MODEL_SPECS = {
         supports_temperature_on_chat=False,
         supports_temperature_on_responses=False,
     ),
+    # gpt-6.3-astra: the video model (video_analysis.py calls it directly, on /v1/responses, with
+    # no temperature and no token cap). NOT yet confirmed live: given gpt-6-astra's shape until
+    # Step 0's live call (video analysis plan) says otherwise.
+    "gpt-6.3-astra": ModelSpec(
+        requires_responses_api_with_reasoning_tools=True,
+        tools_require_responses_api_unconditionally=True,
+        uses_max_completion_tokens=True,
+        supports_temperature_on_chat=False,
+        supports_temperature_on_responses=False,
+    ),
     "deepseek-chat": ModelSpec(supports_reasoning_effort=False),
     "deepseek-reasoner": ModelSpec(supports_reasoning_effort=False),
 }
