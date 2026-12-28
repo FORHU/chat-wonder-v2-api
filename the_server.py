@@ -549,6 +549,11 @@ class ChatRequest(BaseModel):
     # (ilovelawyer-api's document-built case mind map), whose reply is JSON rather than an answer
     # a lawyer reads: auditing it for quotations and contradictions only adds a rewrite round.
     skip_legal_verify: Optional[bool] = None
+    # The lawyer app's "Draft a document" menu (PH lawyer features plan, task 11.2):
+    # {"tool": "generate_legal_document" | "draft_pleading" (or a _uk/_kr twin), "document_type" or
+    # "pleading_type", "fields": {...}}. When set, the turn's first model call must use that tool,
+    # so the menu always produces a document. The fields themselves travel in user_input too.
+    draft_request: Optional[dict] = None
     # Whether this turn must research before it answers (UK legal persona only; see _uk_forced_first_tool).
     # None = the server default (UK_REQUIRE_RESEARCH, on). A caller whose turn is not a legal question to be
     # answered, e.g. a one-shot structured call, sends false to opt out.
@@ -3747,6 +3752,31 @@ UK_RESEARCH_TOOL = "get_legal_recommendation_uk"
 _MIN_WORDS_FOR_REQUIRED_RESEARCH = 6
 
 
+# The drafting tools a "Draft a document" request may force, per legal persona.
+DRAFT_TOOLS_BY_PERSONA = {
+    "legal": ("generate_legal_document", "draft_pleading"),
+    "legal_uk": ("generate_legal_document_uk", "draft_pleading_uk"),
+    "legal_kr": ("generate_legal_document_kr", "draft_pleading_kr"),
+}
+
+
+def _draft_forced_tool(persona: str, state, tools) -> Optional[str]:
+    """The drafting tool this turn's first call must use when the lawyer app's drafting menu sent
+    a draft_request (task 11.2), else None. Only a drafting tool of the turn's own persona that is
+    actually offered; anything else in the request is ignored, so a bad request falls back to an
+    ordinary chat turn rather than failing it."""
+    request = getattr(state, "draft_request", None)
+    # Used once: a later turn on this session (REST or socket) never inherits it.
+    state.draft_request = None
+    if not isinstance(request, dict):
+        return None
+    tool = request.get("tool")
+    if tool not in DRAFT_TOOLS_BY_PERSONA.get(persona, ()):
+        return None
+    offered = {(t.get("function") or {}).get("name") or t.get("name") for t in (tools or [])}
+    return tool if tool in offered else None
+
+
 def _uk_forced_first_tool(persona: str, state, query: str, tools) -> Optional[str]:
     """The tool the first model call of this turn must use, or None to leave the choice to the model.
 
@@ -3758,6 +3788,9 @@ def _uk_forced_first_tool(persona: str, state, query: str, tools) -> Optional[st
 
     Not required for: other personas; turns the caller marked skip_legal_verify (structured one-shot calls);
     turns where the caller sent require_research=false; very short messages ("thanks"); or if the tool is not offered."""
+    drafting = _draft_forced_tool(persona, state, tools)
+    if drafting:
+        return drafting
     if persona != "legal_uk":
         return None
     if os.getenv("UK_REQUIRE_RESEARCH", "true").strip().lower() in ("false", "0", "no"):
@@ -3801,7 +3834,7 @@ def reason_loop(state, query: str, session_id: str = None, tools: list = None, a
     if persona in ("legal", "legal_uk", "legal_kr") and _legal_use_responses_api() and not _force_completions:
         _research = _uk_forced_first_tool(persona, state, query, tools)
         if _research:
-            logging.info("legal_uk: first step requires %s session=%s", _research, session_id)
+            logging.info("%s: first step requires %s session=%s", persona, _research, session_id)
         result = legal_responses_chain.run_function_chain_responses(state, messages, session_id=session_id, tools=tools, query=query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=_auto_approval, force_first_tool=_research, persona=persona, **_chain_kwargs)
     elif persona in INTAKE_PERSONAS and _legal_use_responses_api() and not _force_completions:
         # Same reason as legal/legal_uk (_legal_model_override's docstring): intake's tool
@@ -4194,7 +4227,7 @@ async def streaming_reason_loop(state, query: str, session_id: str = None, tools
     if persona in ("legal", "legal_uk", "legal_kr") and _legal_use_responses_api() and not _force_completions:
         _research = _uk_forced_first_tool(persona, state, query, tools)
         if _research:
-            logging.info("legal_uk: first step requires %s session=%s", _research, session_id)
+            logging.info("%s: first step requires %s session=%s", persona, _research, session_id)
         chain = legal_responses_chain.streaming_run_function_chain_responses(state, messages, session_id=session_id, tools=tools, query=query, model=_model, reasoning_effort=_reasoning_effort, auto_approval=_auto_approval, force_first_tool=_research, persona=persona, **_chain_kwargs)
     elif persona in INTAKE_PERSONAS and _legal_use_responses_api() and not _force_completions:
         # Same reason as reason_loop's non-streaming branch — see _intake_model_override.
@@ -5320,6 +5353,7 @@ async def chat_stream(websocket: WebSocket):
             # Set every turn so one request's opt-out never carries over to the next on this session.
             state.skip_legal_verify = bool(request.skip_legal_verify)
             state.require_research = request.require_research
+            state.draft_request = request.draft_request if isinstance(request.draft_request, dict) else None
             # Dev-tester opt-in for live [CONF] frames — see ChatRequest.confidence_live. Reset
             # every turn for the same reason as the two flags above.
             state.confidence_live = bool(getattr(request, "confidence_live", False))

@@ -3386,6 +3386,75 @@ def _format_authorities_block(authorities: list) -> tuple[str, str]:
     return block, instruction
 
 
+# Section outlines for the PH pleadings the lawyer app's "Draft a document" menu offers (PH lawyer
+# features plan, task 11.2), appended to draft_pleading's prompt when pleading_type matches. Written
+# from the Rules of Court as amended in 2019; they need a PH lawyer's read before launch.
+PH_PLEADING_OUTLINES = {
+    "complaint": [
+        "Caption: court, branch, parties as plaintiff(s) and defendant(s), case number, and the title COMPLAINT",
+        "Parties: each party's name, capacity and residence or principal office",
+        "Allegations of ultimate facts in numbered paragraphs, grouped by cause of action",
+        "Witnesses: the names of the witnesses and a summary of what each will testify to, with their judicial affidavits attached",
+        "Documentary and object evidence relied on, marked as annexes",
+        "Prayer, stating the relief sought, followed by other relief that is just and equitable",
+        "Verification and Certification against Forum Shopping",
+        "Counsel's signature block: name, Roll of Attorneys number, IBP and PTR numbers, MCLE compliance, address and email",
+    ],
+    "answer": [
+        "Caption with the title ANSWER (or ANSWER WITH COUNTERCLAIM)",
+        "Admissions, and specific denials of each allegation denied, stating the facts relied on for each denial",
+        "Affirmative defenses, each in its own numbered heading",
+        "Compulsory counterclaim and cross-claim, if any",
+        "Witnesses with a summary of their testimony and judicial affidavits attached, and documentary evidence as annexes",
+        "Prayer",
+        "Verification, and Certification against Forum Shopping where a counterclaim or cross-claim is pleaded",
+        "Counsel's signature block and proof of service on the plaintiff",
+    ],
+    "complaint_affidavit": [
+        "Title before the Office of the City or Provincial Prosecutor, naming the complainant and the respondent, with the offense charged",
+        "Affiant's personal circumstances: name, age, civil status, citizenship and address, and that the affiant was duly sworn",
+        "Narration of the facts in numbered paragraphs, in the first person, establishing each element of the offense",
+        "Evidence relied on, marked as annexes",
+        "Certification that no similar complaint has been filed elsewhere",
+        "Affiant's signature with government ID",
+        "Jurat, with the prosecutor's or notary's certification that the affiant was personally examined and understood the affidavit",
+    ],
+    "position_paper": [
+        "Caption and the title POSITION PAPER, naming the party it is for",
+        "Statement of the case and its nature",
+        "Statement of facts, with references to the annexes",
+        "Issues",
+        "Arguments and discussion, one heading per issue",
+        "Relief prayed for",
+        "Verification, and annexes with the affidavits of witnesses and documentary evidence",
+    ],
+    "motion": [
+        "Caption and the title of the motion",
+        "Prefatory statement of what the motion asks and on what basis",
+        "Grounds in numbered paragraphs, with the supporting facts and the rules relied on",
+        "Prayer",
+        "Counsel's signature block and proof of service on the other parties",
+    ],
+    "motion_for_reconsideration": [
+        "Caption and the title MOTION FOR RECONSIDERATION, naming the order or decision and its date",
+        "Timeliness: the date the order or decision was received and that the motion is filed within the period",
+        "The specific findings or conclusions said to be unsupported by the evidence or contrary to law, each with the evidence or provision showing why",
+        "Prayer",
+        "Counsel's signature block and proof of service on the other parties",
+    ],
+}
+
+
+def _ph_pleading_outline(pleading_type: str) -> str:
+    """The outline block for draft_pleading's prompt, or "" when the type has none."""
+    key = (pleading_type or "").strip().lower().replace("-", "_").replace(" ", "_")
+    sections = PH_PLEADING_OUTLINES.get(key)
+    if not sections:
+        return ""
+    lines = "\n".join(f"{i}. {line}" for i, line in enumerate(sections, start=1))
+    return f"\n\nFollow this section outline for a Philippine {pleading_type}, in this order:\n{lines}"
+
+
 def draft_pleading(
     pleading_type: str,
     case_facts: str,
@@ -3433,7 +3502,7 @@ def draft_pleading(
 - Case: {case_title}
 - Case No.: {case_number}{responding_to_block}
 - Facts: {case_facts}
-- Grounds: {grounds}{relief_block}{authorities_block}
+- Grounds: {grounds}{relief_block}{authorities_block}{_ph_pleading_outline(pleading_type)}
 
 Write the full pleading text now — not an outline, not a summary of what it should say. Expand the grounds above into properly developed legal argument in numbered paragraphs, applying the facts to the applicable law/rules. Include:
 1. Caption block (court, parties, case number, pleading title, formatted as a PH pleading)
