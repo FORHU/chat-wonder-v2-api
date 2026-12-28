@@ -88,6 +88,25 @@ _SYSTEM_PROMPT = (
 )
 
 
+def _create_with_fallback(client, args: dict):
+    """client.chat.completions.create, or the same call on Amazon Bedrock when OpenAI is out of
+    credits (bedrock_fallback), so the pane stays in the reader's language during an outage.
+    `client` here is the raw SDK client (with_options above skips llm_usage's proxy), so the
+    fallback is applied here; as before, translation calls are not added to the turn's usage."""
+    try:
+        import bedrock_fallback
+    except Exception:  # pragma: no cover - module missing only in stripped-down tests
+        return client.chat.completions.create(**args)
+    if bedrock_fallback.should_skip_openai(client):
+        return bedrock_fallback.chat_create(args)
+    try:
+        return client.chat.completions.create(**args)
+    except Exception as error:
+        if not bedrock_fallback.should_fall_back(client, error):
+            raise
+        return bedrock_fallback.chat_create(args)
+
+
 def make_openai_translator(model_getter: Callable[[], str]):
     """A translate(texts, language_name, client) for the shared OpenAI client. The model is read
     at call time (TRACE_LOCALE_MODEL, else the server's chat model), so a restart-free env change
@@ -114,7 +133,7 @@ def make_openai_translator(model_getter: Callable[[], str]):
             "temperature": 0,
             "response_format": {"type": "json_object"},
         })
-        completion = client.chat.completions.create(**args)
+        completion = _create_with_fallback(client, args)
         raw = completion.choices[0].message.content or ""
         out = json.loads(raw).get("translations")
         if not isinstance(out, list) or len(out) != len(texts) or not all(isinstance(t, str) and t.strip() for t in out):
