@@ -104,10 +104,14 @@ _DROP_ALWAYS = (
     "logprobs", "top_logprobs", "seed", "n",
 )
 # What is kept for the one retry after Bedrock rejects a request as malformed (HTTP 400).
+# reasoning_effort stays: model_registry.shape_chat_args sets it to "none" for models that 400
+# on Chat Completions with tools when it is absent. store stays so every Responses attempt keeps
+# store=False (legal_responses_chain.create_response).
 _MINIMAL_CHAT_KEYS = ("model", "messages", "tools", "tool_choice", "stream", "stream_options",
-                      "max_completion_tokens", "max_tokens", "response_format", "timeout")
+                      "max_completion_tokens", "max_tokens", "response_format", "reasoning_effort",
+                      "timeout")
 _MINIMAL_RESPONSES_KEYS = ("model", "input", "instructions", "tools", "tool_choice", "stream",
-                           "max_output_tokens", "text", "timeout")
+                           "max_output_tokens", "text", "store", "timeout")
 
 _lock = threading.Lock()
 _client = None
@@ -289,10 +293,39 @@ def _shape(openai_args: dict) -> dict:
     return args
 
 
+_PROFILE_PREFIX = re.compile(r"^(?:[a-z-]+\.)?openai\.")
+
+
+def openai_name(bedrock_model_id: str) -> str:
+    """"global.openai.gpt-5.6-terra" -> "gpt-5.6-terra", the name model_registry knows."""
+    return _PROFILE_PREFIX.sub("", (bedrock_model_id or "").strip().lower())
+
+
+def _shape_for_model(args: dict) -> dict:
+    """model_registry.shape_chat_args for the Bedrock model's OpenAI name: max_tokens becomes
+    max_completion_tokens, temperature goes, and reasoning_effort="none" is set with tools, as the
+    model needs."""
+    import model_registry
+    return model_registry.shape_chat_args(openai_name(args.get("model")), args)
+
+
 def chat_args(openai_args: dict) -> dict:
     """OpenAI Chat Completions kwargs -> the same call for Bedrock. stream_options is passed on
-    as given: llm_usage only swallows the trailing usage-only chunk when it asked for one."""
-    return _shape(openai_args)
+    as given: llm_usage only swallows the trailing usage-only chunk when it asked for one.
+    A call from an older model with no twin on Bedrock (gpt-4o, gpt-4.1, gpt-3.5) did no
+    reasoning, so it gets reasoning_effort="none": its small max_tokens budgets are then spent on
+    the answer, not on reasoning."""
+    import model_registry
+    args = _shape(openai_args)
+    asked = _SNAPSHOT_DATE.sub("", (openai_args.get("model") or "").strip().lower())
+    legacy = asked in BUILTIN_MODEL_MAP and asked not in _TWINS
+    # A model that rejects "none" with tools attached (model_registry's
+    # tools_require_responses_api_unconditionally) is left to its own default.
+    refuses_none = args.get("tools") and model_registry.model_spec(
+        openai_name(args["model"])).tools_require_responses_api_unconditionally
+    if legacy and "reasoning_effort" not in args and not refuses_none:
+        args["reasoning_effort"] = "none"
+    return _shape_for_model(args)
 
 
 def responses_args(openai_args: dict) -> dict:
@@ -319,7 +352,8 @@ def call_with_retry(create, args: dict, *, responses: bool):
     if minimal != args:
         attempts.append(minimal)
     if args.get("model") != default_model():
-        attempts.append({**minimal, "model": default_model()})
+        retry = {**minimal, "model": default_model()}
+        attempts.append(retry if responses else _shape_for_model(retry))
     for number, attempt in enumerate(attempts, 1):
         try:
             return create(**attempt), attempt.get("model")

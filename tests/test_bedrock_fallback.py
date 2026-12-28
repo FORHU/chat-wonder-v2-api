@@ -248,8 +248,9 @@ class ChatCompletionsTests(Base):
         result = client.chat.completions.create(model="gpt-5.6-terra", messages=[], reasoning_effort="none",
                                                 parallel_tool_calls=False)
         self.assertEqual(result.choices[0].message.content, "from bedrock")
-        self.assertIn("reasoning_effort", self.bedrock.calls[0])
-        self.assertNotIn("reasoning_effort", self.bedrock.calls[1])
+        # reasoning_effort is kept on the retry: some models 400 on tools without it.
+        self.assertEqual(self.bedrock.calls[1]["reasoning_effort"], "none")
+        self.assertIn("parallel_tool_calls", self.bedrock.calls[0])
         self.assertNotIn("parallel_tool_calls", self.bedrock.calls[1])
 
     def test_a_refused_twin_is_retried_on_the_default_model(self):
@@ -265,8 +266,35 @@ class ChatCompletionsTests(Base):
         self.bedrock.errors = [access_denied(), access_denied(), access_denied()]
         client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
         with self.assertRaises(openai.PermissionDeniedError):
-            client.chat.completions.create(model="gpt-6-sol", messages=[], reasoning_effort="low")
+            client.chat.completions.create(model="gpt-6-sol", messages=[], reasoning_effort="low",
+                                           parallel_tool_calls=False)
         self.assertEqual(len(self.bedrock.calls), 3)
+
+    def test_an_older_model_is_shaped_for_its_bedrock_stand_in(self):
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        client.chat.completions.create(model="gpt-4o-mini", messages=[], max_tokens=40, temperature=0.2,
+                                       tools=tools)
+        sent = self.bedrock.calls[0]
+        self.assertEqual(len(self.bedrock.calls), 1)
+        self.assertEqual(sent["model"], LUNA)
+        self.assertEqual(sent["max_completion_tokens"], 40)
+        self.assertNotIn("max_tokens", sent)
+        self.assertNotIn("temperature", sent)
+        self.assertEqual(sent["reasoning_effort"], "none")
+        self.assertEqual(sent["tools"], tools)
+
+    def test_an_older_model_without_tools_does_no_reasoning(self):
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        client.chat.completions.create(model="gpt-4o", messages=[], max_tokens=40)
+        sent = self.bedrock.calls[0]
+        self.assertEqual(sent["model"], "global.openai.gpt-5.6-terra")
+        self.assertEqual(sent["reasoning_effort"], "none")
+
+    def test_a_twin_keeps_its_own_reasoning_effort(self):
+        client = llm_usage.UsageTrackingOpenAI(openai_client(Endpoint(errors=[out_of_credits()])))
+        client.chat.completions.create(model="gpt-6-sol", messages=[], reasoning_effort="high")
+        self.assertEqual(self.bedrock.calls[0]["reasoning_effort"], "high")
 
 
 class ResponsesApiTests(Base):
@@ -298,6 +326,17 @@ class ResponsesApiTests(Base):
         self.assertEqual(result.output_text, "judge says ok")
         self.assertEqual(result.model, "bedrock/global.openai.gpt-6.1-terra")
         self.assertEqual(self.bedrock.calls[0]["timeout"], 90)
+
+    def test_every_bedrock_attempt_keeps_store_off(self):
+        self.bedrock.errors = [bad_request(), bad_request()]
+        self.bedrock.result = lambda kw: NS(model=kw["model"], output_text="ok",
+                                            usage=NS(input_tokens=1, output_tokens=1))
+        client = openai_client(Endpoint(errors=[out_of_credits()]))
+        create_response(client, model="gpt-6-sol", input=[], reasoning={"effort": "low"},
+                        parallel_tool_calls=False)
+        self.assertEqual(len(self.bedrock.calls), 3)
+        for call in self.bedrock.calls:
+            self.assertIs(call["store"], False)
 
     def test_openai_is_used_when_it_has_credits(self):
         openai_endpoint = Endpoint(result=NS(model="gpt-5.6-terra", output_text="openai",
