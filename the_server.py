@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import os
+from pii_mask import mask_ph_text
 import asyncio
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -829,7 +830,8 @@ def process_persona(user_input: str, jurisdiction: str = None):
 
     elif user_input.lower().startswith("[legal ai]"):
         persona = "legal"
-        user_input = user_input[10:].strip()
+        # Second guard behind ilovelawyer-api's own masking: PH ID numbers never reach the model.
+        user_input = mask_ph_text(user_input[10:].strip())
         legal_whitelist = [
             "search_jurisprudence",
             "search_republic_acts",
