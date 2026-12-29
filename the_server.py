@@ -707,6 +707,9 @@ class SuggestNextEvidenceRequest(BaseModel):
 class CategorizeDocumentRequest(BaseModel):
     text: str
     filename: Optional[str] = None
+    # The case's language ("ko", "en", ...): the label is shown to the lawyer as the document's
+    # group in the Evidence pane, so a Korean case gets Korean labels. None keeps English.
+    language: Optional[str] = None
 
 class SynthesizeDocumentsRequest(BaseModel):
     summaries: List[str]
@@ -6505,6 +6508,15 @@ async def generate_document_upload_url(request: DocumentUploadUrlRequest):
     return {"success": True, "s3_key": s3_key, "url": presigned_url, "content_type": content_type}
 
 
+def _category_language_rule(language: Optional[str]) -> str:
+    """The prompt line that sets the label's language; empty for English (the examples are)."""
+    code = (language or "").strip().lower().replace("_", "-").split("-")[0]
+    if code == "ko":
+        return ("Write the label in Korean, as a Korean lawyer would name the document "
+                "(e.g. \"임대차계약서\", \"내용증명\", \"문자메시지 내역\", \"준비서면\").\n\n")
+    return ""
+
+
 @app.post("/api/legal/categorize-document")
 async def categorize_document(request: CategorizeDocumentRequest):
     """AI-assigned category for an uploaded case document — a short, free-form label the
@@ -6526,6 +6538,7 @@ async def categorize_document(request: CategorizeDocumentRequest):
             "for what this document IS (e.g. \"Employment Contract\", \"Court Pleading\", "
             "\"Demand Letter\", \"Medical Record\", \"Correspondence\", \"Affidavit\"). "
             "Choose the label yourself — there is no fixed list. Be specific but concise.\n\n"
+            f"{_category_language_rule(request.language)}"
             f"Filename: {request.filename or 'unknown'}\n\n"
             f"Document text (first 3000 chars):\n{request.text[:3000]}"
         )
