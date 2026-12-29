@@ -42,6 +42,22 @@ class CategorizeUsageTests(unittest.TestCase):
             out = asyncio.run(srv.categorize_document(req))
         self.assertEqual(out["usage"]["call_count"], 1)
 
+    def test_korean_case_asks_for_a_korean_label(self):
+        prompts = []
+
+        def create(**kw):
+            prompts.append(kw["messages"][-1]["content"])
+            return _fake_inner('{"category": "임대차계약서"}').chat.completions.create(**kw)
+
+        factory = lambda **kw: llm_usage.UsageTrackingOpenAI(NS(chat=NS(completions=NS(create=create))))
+        with mock.patch.object(srv, "make_openai_client", factory), \
+                mock.patch.object(srv._context, "openai_api_key", "k"):
+            out = asyncio.run(srv.categorize_document(srv.CategorizeDocumentRequest(text="임대차계약서", language="ko")))
+            asyncio.run(srv.categorize_document(srv.CategorizeDocumentRequest(text="Lease")))
+        self.assertEqual(out["category"], "임대차계약서")
+        self.assertIn("Write the label in Korean", prompts[0])
+        self.assertNotIn("Write the label in Korean", prompts[1])
+
     def test_missing_key_still_returns_zero_usage(self):
         with mock.patch.object(srv._context, "openai_api_key", None):
             out = asyncio.run(srv.categorize_document(srv.CategorizeDocumentRequest(text="t")))
