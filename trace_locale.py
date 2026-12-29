@@ -300,6 +300,10 @@ _KO_EXACT = {
     "Parsing citations": "인용 분석 중",
     "Fetching citation network": "인용 관계 가져오는 중",
     "Verifying citations": "인용 검증 중",
+    # analyze_document / analyze_document_kr with no file name.
+    "Reading document": "문서 읽는 중",
+    "Analyzing document": "문서 분석 중",
+    "Fetching legislation section": "조항 가져오는 중",
 }
 
 # Tools that only reach the "Running <tool name>" fallback, by that name with spaces.

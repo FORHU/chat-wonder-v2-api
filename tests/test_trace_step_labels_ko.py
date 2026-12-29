@@ -13,6 +13,8 @@ class StepLabelTests(unittest.TestCase):
         self.assertEqual(trace_locale.step_label("Korean Law Search: 주택임대차보호법", "ko"), "한국 법령 검색: 주택임대차보호법")
         self.assertEqual(trace_locale.step_label("Reading law text", "ko"), "법령 본문 읽는 중")
         self.assertEqual(trace_locale.step_label("Running some new tool", "ko"), "도구 실행 중: some new tool")
+        self.assertEqual(trace_locale.step_label("Reading document", "ko"), "문서 읽는 중")
+        self.assertEqual(trace_locale.step_label("Reading: 임대차계약서.pdf", "ko"), "읽는 중: 임대차계약서.pdf")
 
     def test_other_readers_keep_the_english_label(self):
         for language in (None, "en", "tl"):
