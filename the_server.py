@@ -63,7 +63,7 @@ from legal_fact_boost import (
 import legal_responses_chain
 from chain_output import JSON_OBJECT_PERSONAS, output_format_args, tool_limit_instruction
 import legal_decisions
-from legal_verify import DRAFT_DISCARD, inject_verifier_feedback, make_legal_verifier, verifier_trace_text
+from legal_verify import DRAFT_DISCARD, inject_verifier_feedback, make_legal_verifier, self_check_label, verifier_trace_text
 import confidence
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -3952,6 +3952,17 @@ def _trace_label_for_call(tool_name: str, args: dict) -> str:
     return f"Running {tool_name.replace('_', ' ')}"
 
 
+def _session_trace_language(session_id: Optional[str]) -> Optional[str]:
+    """The language the session's trace is shown in (trace_locale.language_code), or None."""
+    state = _context.sessions.get(session_id) if session_id else None
+    return trace_locale.language_code(state) if state is not None else None
+
+
+def _trace_step_label(session_id: Optional[str], tool_name: str, args: dict) -> str:
+    """_trace_label_for_call in the reader's language (trace_locale.step_label)."""
+    return trace_locale.step_label(_trace_label_for_call(tool_name, args), _session_trace_language(session_id))
+
+
 def _trace_count_for_result(tool_name: str, result) -> "int | None":
     """Result count for a '[TRACE]' result frame, e.g. rendered as '— 12 sources'."""
     if not isinstance(result, dict):
@@ -4671,7 +4682,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
             yield DRAFT_DISCARD
             _discarded_draft = full_response
             _verify_step_id = f"verify:{refine_round}"
-            yield f"[TRACE]{json.dumps({'id': _verify_step_id, 'phase': 'start', 'tool': 'self_check', 'label': f'Self-check: revising {feedback.summary}'})}[/TRACE]"
+            yield f"[TRACE]{json.dumps({'id': _verify_step_id, 'phase': 'start', 'tool': 'self_check', 'label': self_check_label(feedback, _session_trace_language(session_id))})}[/TRACE]"
             inject_verifier_feedback(messages, full_response, feedback)
             continue
 
@@ -4700,7 +4711,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
             summary=f"The AI is now running '{function_call['name']}' to retrieve the information it needs.")
         await asyncio.sleep(0)
         _trace_step_id = f"{iteration}:{function_call['name']}"
-        yield f"[TRACE]{json.dumps({'id': _trace_step_id, 'phase': 'start', 'tool': function_call['name'], 'label': _trace_label_for_call(function_call['name'], cur_args if isinstance(cur_args, dict) else {})})}[/TRACE]"
+        yield f"[TRACE]{json.dumps({'id': _trace_step_id, 'phase': 'start', 'tool': function_call['name'], 'label': _trace_step_label(session_id, function_call['name'], cur_args if isinstance(cur_args, dict) else {})})}[/TRACE]"
 
         funcall_chains.append({"name": function_call["name"], "args": cur_args})
 
