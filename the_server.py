@@ -613,6 +613,12 @@ class ChatRequest(BaseModel):
     # field, not an env var, specifically so a production client cannot receive live telemetry
     # frames even if a server-side flag is flipped by mistake.
     confidence_live: Optional[bool] = False
+    # Which post-answer extras this turn wants: any of "structured_data" (timeline + map),
+    # "reasoning" (the AI Reasoning pane's explanation) and "decisions" (decision records).
+    # None, the default, keeps every extra, as lawyer chat needs. ilovelawyer-api's Legal Terminal
+    # pane calls send ["reasoning"]: they throw the timeline and decision records away, and each
+    # extra is one more model call the caller waits on after __END__.
+    extras: Optional[List[str]] = None
 
 class ApproveRequest(BaseModel):
     session_id: str
@@ -5041,6 +5047,12 @@ def chat_with_tier(request: ChatRequest, x_routing_tier: str = Header(),
         tier_routing.bind(None)
 
 
+def _wants_extra(request, name: str) -> bool:
+    """True when this turn asked for the post-answer extra `name` (see ChatRequest.extras)."""
+    extras = getattr(request, "extras", None)
+    return extras is None or name in extras
+
+
 def _chat(request: ChatRequest):
     llm_usage.start_turn()
     _t_start = time.time()
@@ -5371,12 +5383,14 @@ def _chat(request: ChatRequest):
     reasoning = None
     decisions = None
     if persona in ("legal", "legal_uk", "legal_kr") and final_text:
-        reasoning = _generate_reasoning_explanation(
-            user_input, final_text, state.last_search_legal_results, state.last_turn_tool_log, state,
-        )
-        decisions = _generate_decision_records(
-            user_input, final_text, state.last_search_legal_results, state.last_turn_tool_log, state,
-        )
+        if _wants_extra(request, "reasoning"):
+            reasoning = _generate_reasoning_explanation(
+                user_input, final_text, state.last_search_legal_results, state.last_turn_tool_log, state,
+            )
+        if _wants_extra(request, "decisions"):
+            decisions = _generate_decision_records(
+                user_input, final_text, state.last_search_legal_results, state.last_turn_tool_log, state,
+            )
 
     # Before `usage` is read: the translated reasoning-pane steps are billed to this turn too.
     flush_trace_locale(session_id)
@@ -6178,35 +6192,40 @@ async def chat_stream(websocket: WebSocket):
                             logging.info("_generate_audio_overview_script %.2fs", time.time() - t_ao)
                             if audio_overview:
                                 await websocket.send_text(f"[AUDIO_OVERVIEW_DATA]{json.dumps(audio_overview)}")
-                        t_sd = time.time()
-                        structured = await asyncio.to_thread(_generate_structured_data, full_response.strip(), state)
-                        logging.info("_generate_structured_data %.2fs", time.time() - t_sd)
-                        if structured:
-                            await websocket.send_text(f"[STRUCTURED_DATA]{json.dumps(structured)}")
-                        t_re = time.time()
-                        reasoning = await asyncio.to_thread(
-                            _generate_reasoning_explanation,
-                            user_input,
-                            final_text,
-                            state.last_search_legal_results,
-                            state.last_turn_tool_log,
-                            state,
-                        )
-                        logging.info("_generate_reasoning_explanation %.2fs", time.time() - t_re)
-                        if reasoning:
-                            await websocket.send_text(json.dumps({"type": "reasoning", "session_id": session_id, "data": reasoning}))
-                        t_dr = time.time()
-                        decisions = await asyncio.to_thread(
-                            _generate_decision_records,
-                            user_input,
-                            final_text,
-                            state.last_search_legal_results,
-                            state.last_turn_tool_log,
-                            state,
-                        )
-                        logging.info("_generate_decision_records %.2fs", time.time() - t_dr)
-                        if decisions:
-                            await websocket.send_text(json.dumps({"type": "decisions", "session_id": session_id, "data": decisions}))
+                        # Each extra below is one more model call; a caller that names its extras
+                        # (ChatRequest.extras) gets only those.
+                        if _wants_extra(request, "structured_data"):
+                            t_sd = time.time()
+                            structured = await asyncio.to_thread(_generate_structured_data, full_response.strip(), state)
+                            logging.info("_generate_structured_data %.2fs", time.time() - t_sd)
+                            if structured:
+                                await websocket.send_text(f"[STRUCTURED_DATA]{json.dumps(structured)}")
+                        if _wants_extra(request, "reasoning"):
+                            t_re = time.time()
+                            reasoning = await asyncio.to_thread(
+                                _generate_reasoning_explanation,
+                                user_input,
+                                final_text,
+                                state.last_search_legal_results,
+                                state.last_turn_tool_log,
+                                state,
+                            )
+                            logging.info("_generate_reasoning_explanation %.2fs", time.time() - t_re)
+                            if reasoning:
+                                await websocket.send_text(json.dumps({"type": "reasoning", "session_id": session_id, "data": reasoning}))
+                        if _wants_extra(request, "decisions"):
+                            t_dr = time.time()
+                            decisions = await asyncio.to_thread(
+                                _generate_decision_records,
+                                user_input,
+                                final_text,
+                                state.last_search_legal_results,
+                                state.last_turn_tool_log,
+                                state,
+                            )
+                            logging.info("_generate_decision_records %.2fs", time.time() - t_dr)
+                            if decisions:
+                                await websocket.send_text(json.dumps({"type": "decisions", "session_id": session_id, "data": decisions}))
                         if mind_map_task is not None:
                             mind_map = await mind_map_task
                             mind_map_task = None
