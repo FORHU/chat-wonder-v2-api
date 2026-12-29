@@ -40,6 +40,8 @@ class VerifierFeedback:
     """What a chain loop injects (message) and shows in the trace (summary)."""
     message: str
     summary: str
+    # The same summary in Korean, for the step label a Korean reader sees (see self_check_label).
+    summary_ko: Optional[str] = None
 
 
 Verifier = Callable[[str, int], Optional[VerifierFeedback]]
@@ -272,7 +274,9 @@ class AuditReport:
     def url_issue_count(self) -> int:
         return len(self.unverified_urls) + len(self.truncated_urls)
 
-    def summary(self) -> str:
+    def summary(self, language: str = "en") -> str:
+        if language == "ko":
+            return self._summary_ko()
         parts = []
         if self.url_issue_count:
             parts.append(f"{self.url_issue_count} unverified citation link(s)")
@@ -290,6 +294,25 @@ class AuditReport:
         if self.missing_authorities:
             parts.append(f"{len(self.missing_authorities)} user-named authority(ies) not addressed")
         return ", ".join(parts) or "no issues"
+
+    def _summary_ko(self) -> str:
+        parts = []
+        if self.url_issue_count:
+            parts.append(f"확인되지 않은 인용 링크 {self.url_issue_count}건")
+        if self.unverified_quotes:
+            parts.append(f"확인되지 않은 인용문 {len(self.unverified_quotes)}건")
+        if self.exhibit_misquotes:
+            parts.append(f"증거 원문과 다른 인용문 {len(self.exhibit_misquotes)}건")
+        if self.missing_provisions:
+            names = ", ".join(p.name for p in self.missing_provisions)
+            parts.append(f"언급되지 않은 핵심 조항 {len(self.missing_provisions)}건 ({names})")
+        if self.unsupported_attributions:
+            parts.append(f"사건 문서로 뒷받침되지 않는 진술 귀속 {len(self.unsupported_attributions)}건")
+        if self.contradiction_deficit:
+            parts.append(f"모순 {self.min_contradiction_resolutions}건 중 {self.contradiction_resolutions}건만 해소")
+        if self.missing_authorities:
+            parts.append(f"다루지 않은 질문 속 법령·판례 {len(self.missing_authorities)}건")
+        return ", ".join(parts) or "문제 없음"
 
 
 def collect_tool_result_citables(search_results) -> List[Tuple[str, str]]:
@@ -520,6 +543,13 @@ def inject_verifier_feedback(items: list, draft: str, feedback: VerifierFeedback
     items.append({"role": "system", "content": feedback.message})
 
 
+def self_check_label(feedback: VerifierFeedback, language: Optional[str]) -> str:
+    """The chat's step label while a draft is revised, in the reader's language."""
+    if language == "ko":
+        return f"자체 점검: 수정 중 ({feedback.summary_ko or feedback.summary})"
+    return f"Self-check: revising {feedback.summary}"
+
+
 def verifier_trace_text(feedback: VerifierFeedback, round_no: int) -> Tuple[str, str]:
     """(text, summary) for broadcast_trace when a revise round starts."""
     return (
@@ -596,6 +626,6 @@ def make_legal_verifier(
             return None
         logging.info("[legal-verify] round %d: %s — sending feedback", rounds_done + 1, report.summary())
         increment_metric_counter("legal.verify_refine.count", value=1, tags=tags, session_id=None)
-        return VerifierFeedback(message=build_verifier_feedback(report), summary=report.summary())
+        return VerifierFeedback(message=build_verifier_feedback(report), summary=report.summary(), summary_ko=report.summary("ko"))
 
     return verify

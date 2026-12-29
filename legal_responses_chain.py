@@ -39,7 +39,7 @@ from chain_output import JSON_OBJECT_PERSONAS, output_format_args, tool_limit_in
 import ai_model_policy
 import model_router
 import tier_routing
-from legal_verify import DRAFT_DISCARD, Verifier, inject_verifier_feedback, verifier_trace_text
+from legal_verify import DRAFT_DISCARD, Verifier, inject_verifier_feedback, self_check_label, verifier_trace_text
 
 
 def create_response(client, **args):
@@ -703,7 +703,8 @@ async def streaming_run_function_chain_responses(
         _describe_tool_args,
         _summarize_tool_result,
         _trace_count_for_result,
-        _trace_label_for_call,
+        _trace_step_label,
+        _session_trace_language,
         broadcast_trace,
         execute_function_call,
         _prefill_uk_pleading_authorities,
@@ -915,7 +916,7 @@ async def streaming_run_function_chain_responses(
             yield DRAFT_DISCARD
             _discarded_draft = full_response
             _verify_step_id = f"verify:{refine_round}"
-            yield f"[TRACE]{json.dumps({'id': _verify_step_id, 'phase': 'start', 'tool': 'self_check', 'label': f'Self-check: revising {feedback.summary}'})}[/TRACE]"
+            yield f"[TRACE]{json.dumps({'id': _verify_step_id, 'phase': 'start', 'tool': 'self_check', 'label': self_check_label(feedback, _session_trace_language(session_id))})}[/TRACE]"
             inject_verifier_feedback(input_items, full_response, feedback)
             continue
 
@@ -969,7 +970,7 @@ async def streaming_run_function_chain_responses(
         )
         await asyncio.sleep(0)
         _trace_step_id = f"{iteration}:{function_call['name']}"
-        yield f"[TRACE]{json.dumps({'id': _trace_step_id, 'phase': 'start', 'tool': function_call['name'], 'label': _trace_label_for_call(function_call['name'], cur_args if isinstance(cur_args, dict) else {})})}[/TRACE]"
+        yield f"[TRACE]{json.dumps({'id': _trace_step_id, 'phase': 'start', 'tool': function_call['name'], 'label': _trace_step_label(session_id, function_call['name'], cur_args if isinstance(cur_args, dict) else {})})}[/TRACE]"
 
         funcall_chains.append({"name": function_call["name"], "args": cur_args})
         result = await asyncio.to_thread(execute_function_call, function_call, session_id=session_id)
@@ -1014,7 +1015,7 @@ async def streaming_run_function_chain_responses(
         if _prefetched:
             for _pf in _deliver_prefetched(_prefetched, input_items, funcall_chains, tool_log, prefetched_keys, _summarize_tool_result):
                 _pf_id = f"{iteration}:prefetch:{_pf['call_id']}"
-                yield f"[TRACE]{json.dumps({'id': _pf_id, 'phase': 'start', 'tool': 'legislation_get_section', 'label': _trace_label_for_call('legislation_get_section', _pf['args'])})}[/TRACE]"
+                yield f"[TRACE]{json.dumps({'id': _pf_id, 'phase': 'start', 'tool': 'legislation_get_section', 'label': _trace_step_label(session_id, 'legislation_get_section', _pf['args'])})}[/TRACE]"
                 yield f"[TRACE]{json.dumps({'id': _pf_id, 'phase': 'result', 'tool': 'legislation_get_section', 'count': _trace_count_for_result('legislation_get_section', _pf['result'])})}[/TRACE]"
         input_items.append({
             "role": "system",
