@@ -39,6 +39,7 @@ from chain_output import JSON_OBJECT_PERSONAS, output_format_args, tool_limit_in
 import ai_model_policy
 import model_router
 import prompt_cache
+from reason_filter import ReasonLineFilter
 import tier_routing
 from legal_verify import DRAFT_DISCARD, Verifier, inject_verifier_feedback, self_check_label, verifier_trace_text
 
@@ -781,6 +782,7 @@ async def streaming_run_function_chain_responses(
         _xai_buffer = ""
         _xai_first_line_done = False
         _xai_reason = None
+        _reason_filter = ReasonLineFilter()
         last_response = ""
 
         async for event in _astream_llm(perform_responses_call, input_items):
@@ -813,13 +815,22 @@ async def streaming_run_function_chain_responses(
                     else:
                         last_response += first_line + "\n"
                         yield first_line + "\n"
+                    remainder = _reason_filter.feed(remainder)
                     if remainder:
                         last_response += remainder
                         yield remainder
                     _xai_buffer = ""
             else:
-                last_response += part
-                yield part
+                part = _reason_filter.feed(part)
+                if part:
+                    last_response += part
+                    yield part
+        _held = _reason_filter.flush()
+        if _held:
+            last_response += _held
+            yield _held
+        if _xai_reason is None:
+            _xai_reason = _reason_filter.reason
         # One-shot: see run_function_chain_responses's identical comment -- a tool override only
         # pins the ONE call that processes that tool's result, not every call for the rest of the
         # turn. _current_model was already read into this call's request inside perform_responses_call

@@ -2,6 +2,7 @@
 
 import os
 from pii_mask import mask_ph_text
+from reason_filter import ReasonLineFilter
 import asyncio
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -4603,6 +4604,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
         _xai_buffer = ""
         _xai_first_line_done = False
         _xai_reason = None
+        _reason_filter = ReasonLineFilter()
         _iter_start = time.time()
         last_response = ""
         _first_token_time = None
@@ -4652,15 +4654,27 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
                         if first_line.strip().startswith("REASON:"):
                             _xai_reason = first_line.strip()[7:].strip()
                         else:
-                            last_response += first_line + "\n"
-                            yield first_line + "\n"
+                            _first = _reason_filter.feed(first_line + "\n")
+                            if _first:
+                                last_response += _first
+                                yield _first
+                        remainder = _reason_filter.feed(remainder)
                         if remainder:
                             last_response += remainder
                             yield remainder
                         _xai_buffer = ""
                 else:
-                    last_response += part
-                    yield part
+                    part = _reason_filter.feed(part)
+                    if part:
+                        last_response += part
+                        yield part
+
+        _held = _reason_filter.flush()
+        if _held:
+            last_response += _held
+            yield _held
+        if _xai_reason is None:
+            _xai_reason = _reason_filter.reason
 
         if _xai_buffer and not _xai_first_line_done:
             if _xai_buffer.strip().startswith("REASON:"):
