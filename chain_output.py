@@ -22,7 +22,9 @@ def tool_limit_instruction(persona):
         "limit anywhere in your prose answer. Write the best answer possible "
         "from the information already gathered above. If any document, "
         "authority, or issue could not be reviewed in time, list it under a "
-        "final \"## Not Yet Reviewed\" section as a plain bullet list — do not "
+        "final \"## Not Yet Reviewed\" section (that heading written in the "
+        "language of your answer, e.g. \"## 아직 검토하지 못한 사항\" in a Korean "
+        "answer) as a plain bullet list — do not "
         "mention tool calls, turn limits, or this constraint anywhere else in "
         "the answer."
     )

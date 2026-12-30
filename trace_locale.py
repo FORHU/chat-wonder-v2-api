@@ -265,3 +265,75 @@ class TraceLocalizer:
             self._emit(json.dumps(payload, ensure_ascii=False))
         except Exception as e:
             logging.warning("trace_locale: emit failed: %s", e)
+
+
+# --- Step labels -------------------------------------------------------------------------------
+# The short "[TRACE]" labels the chat shows while an answer is being written ("Running get case
+# document", "Reading law text: 제3조") are built in the_server._trace_label_for_call and never
+# pass through the summary translator above, so a Korean reader saw them in English. They are
+# fixed phrases, so they are mapped here without a model call; the part after the colon (the
+# query, the law, the file) is kept as it is. A label not listed stays English.
+
+_KO_PREFIXES = {
+    "Knowledge Search": "지식 검색",
+    "Legislation Search": "법령 검색",
+    "Case Law Search": "판례 검색",
+    "Fetching case": "사건 가져오는 중",
+    "Researching": "조사 중",
+    "Looking up Korean law": "한국 법령 확인 중",
+    "Korean Law Search": "한국 법령 검색",
+    "Korean Legal Research": "한국 법률 조사",
+    "Reading law text": "법령 본문 읽는 중",
+    "Fetching annex": "별표 가져오는 중",
+    "Ordinance Radar": "자치법규 검색",
+    "Decision Search": "판례·결정례 검색",
+    "Fetching decision": "판례·결정례 가져오는 중",
+    "Reading": "읽는 중",
+    "Analyzing": "분석 중",
+    "Resolving citation": "인용 확인 중",
+}
+
+_KO_EXACT = {
+    "Checking specialized legal tools": "전문 법률 도구 확인 중",
+    "Checking legal reference tools": "법률 참고 도구 확인 중",
+    "Formatting citation": "인용 형식 정리 중",
+    "Parsing citations": "인용 분석 중",
+    "Fetching citation network": "인용 관계 가져오는 중",
+    "Verifying citations": "인용 검증 중",
+    # analyze_document / analyze_document_kr with no file name.
+    "Reading document": "문서 읽는 중",
+    "Analyzing document": "문서 분석 중",
+    "Fetching legislation section": "조항 가져오는 중",
+}
+
+# Tools that only reach the "Running <tool name>" fallback, by that name with spaces.
+_KO_RUNNING = {
+    "get case document": "사건 문서 읽는 중",
+    "search case documents": "사건 문서 검색 중",
+    "list case documents": "사건 문서 목록 확인 중",
+    "get case context": "사건 정보 확인 중",
+    "search knowledge base": "지식 기반 검색 중",
+}
+
+
+def step_label(label: str, language: Optional[str]) -> str:
+    """`label` for a reader in `language` ("ko" maps to Korean; anything else is unchanged)."""
+    if language != "ko" or not label:
+        return label
+    if label in _KO_EXACT:
+        return _KO_EXACT[label]
+    if label.startswith("Verifying citations (") and label.endswith(")"):
+        return f"인용 검증 중 {label[len('Verifying citations '):]}"
+    if label.startswith("Running "):
+        name = label[len("Running "):]
+        return _KO_RUNNING.get(name.lower(), f"도구 실행 중: {name}")
+    if label.startswith("Drafting "):
+        return f"작성 중: {label[len('Drafting '):]}"
+    if label.startswith("Fetching section "):
+        return f"조항 가져오는 중: {label[len('Fetching section '):]}"
+    head, sep, rest = label.partition(": ")
+    if head in _KO_PREFIXES:
+        return f"{_KO_PREFIXES[head]}: {rest}" if sep else _KO_PREFIXES[head]
+    if not sep and label in _KO_PREFIXES:
+        return _KO_PREFIXES[label]
+    return label

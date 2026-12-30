@@ -63,7 +63,7 @@ from legal_fact_boost import (
 import legal_responses_chain
 from chain_output import JSON_OBJECT_PERSONAS, output_format_args, tool_limit_instruction
 import legal_decisions
-from legal_verify import DRAFT_DISCARD, inject_verifier_feedback, make_legal_verifier, verifier_trace_text
+from legal_verify import DRAFT_DISCARD, inject_verifier_feedback, make_legal_verifier, self_check_label, verifier_trace_text
 import confidence
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -713,6 +713,9 @@ class SuggestNextEvidenceRequest(BaseModel):
 class CategorizeDocumentRequest(BaseModel):
     text: str
     filename: Optional[str] = None
+    # The case's language ("ko", "en", ...): the label is shown to the lawyer as the document's
+    # group in the Evidence pane, so a Korean case gets Korean labels. None keeps English.
+    language: Optional[str] = None
 
 class SynthesizeDocumentsRequest(BaseModel):
     summaries: List[str]
@@ -3958,6 +3961,17 @@ def _trace_label_for_call(tool_name: str, args: dict) -> str:
     return f"Running {tool_name.replace('_', ' ')}"
 
 
+def _session_trace_language(session_id: Optional[str]) -> Optional[str]:
+    """The language the session's trace is shown in (trace_locale.language_code), or None."""
+    state = _context.sessions.get(session_id) if session_id else None
+    return trace_locale.language_code(state) if state is not None else None
+
+
+def _trace_step_label(session_id: Optional[str], tool_name: str, args: dict) -> str:
+    """_trace_label_for_call in the reader's language (trace_locale.step_label)."""
+    return trace_locale.step_label(_trace_label_for_call(tool_name, args), _session_trace_language(session_id))
+
+
 def _trace_count_for_result(tool_name: str, result) -> "int | None":
     """Result count for a '[TRACE]' result frame, e.g. rendered as '— 12 sources'."""
     if not isinstance(result, dict):
@@ -4677,7 +4691,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
             yield DRAFT_DISCARD
             _discarded_draft = full_response
             _verify_step_id = f"verify:{refine_round}"
-            yield f"[TRACE]{json.dumps({'id': _verify_step_id, 'phase': 'start', 'tool': 'self_check', 'label': f'Self-check: revising {feedback.summary}'})}[/TRACE]"
+            yield f"[TRACE]{json.dumps({'id': _verify_step_id, 'phase': 'start', 'tool': 'self_check', 'label': self_check_label(feedback, _session_trace_language(session_id))})}[/TRACE]"
             inject_verifier_feedback(messages, full_response, feedback)
             continue
 
@@ -4706,7 +4720,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
             summary=f"The AI is now running '{function_call['name']}' to retrieve the information it needs.")
         await asyncio.sleep(0)
         _trace_step_id = f"{iteration}:{function_call['name']}"
-        yield f"[TRACE]{json.dumps({'id': _trace_step_id, 'phase': 'start', 'tool': function_call['name'], 'label': _trace_label_for_call(function_call['name'], cur_args if isinstance(cur_args, dict) else {})})}[/TRACE]"
+        yield f"[TRACE]{json.dumps({'id': _trace_step_id, 'phase': 'start', 'tool': function_call['name'], 'label': _trace_step_label(session_id, function_call['name'], cur_args if isinstance(cur_args, dict) else {})})}[/TRACE]"
 
         funcall_chains.append({"name": function_call["name"], "args": cur_args})
 
@@ -6531,6 +6545,15 @@ async def generate_document_upload_url(request: DocumentUploadUrlRequest):
     return {"success": True, "s3_key": s3_key, "url": presigned_url, "content_type": content_type}
 
 
+def _category_language_rule(language: Optional[str]) -> str:
+    """The prompt line that sets the label's language; empty for English (the examples are)."""
+    code = (language or "").strip().lower().replace("_", "-").split("-")[0]
+    if code == "ko":
+        return ("Write the label in Korean, as a Korean lawyer would name the document "
+                "(e.g. \"임대차계약서\", \"내용증명\", \"문자메시지 내역\", \"준비서면\").\n\n")
+    return ""
+
+
 @app.post("/api/legal/categorize-document")
 async def categorize_document(request: CategorizeDocumentRequest):
     """AI-assigned category for an uploaded case document — a short, free-form label the
@@ -6552,6 +6575,7 @@ async def categorize_document(request: CategorizeDocumentRequest):
             "for what this document IS (e.g. \"Employment Contract\", \"Court Pleading\", "
             "\"Demand Letter\", \"Medical Record\", \"Correspondence\", \"Affidavit\"). "
             "Choose the label yourself — there is no fixed list. Be specific but concise.\n\n"
+            f"{_category_language_rule(request.language)}"
             f"Filename: {request.filename or 'unknown'}\n\n"
             f"Document text (first 3000 chars):\n{request.text[:3000]}"
         )
