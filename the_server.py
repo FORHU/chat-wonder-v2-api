@@ -29,10 +29,10 @@ import contextvars
 import llm_usage
 from llm_usage import make_openai_client
 import model_registry
-import light_extraction
 import model_router
 import routing_overrides
 import tier_routing
+import light_extraction
 import trace_locale
 from kr_intake_guidance import intake_guidance
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Query, Header
@@ -572,9 +572,6 @@ class ChatRequest(BaseModel):
     csets: Optional[int] = None
     case_document_ids: Optional[List[str]] = None
     case_document_chunk_ids: Optional[List[str]] = None
-    # One plain model call for a JSON pane that reads only its own prompt (light_extraction.py):
-    # short system prompt, no tools, an output cap. Legal personas only; ignored otherwise.
-    light_extraction: Optional[bool] = None
     # Every attached document's id/name/category, regardless of whether its chunks were
     # selected into this turn's context — see docs/adr/0005. Lets the model know an exhibit
     # exists (and fetch it via get_case_document) even when it didn't make the relevance cut.
@@ -598,6 +595,9 @@ class ChatRequest(BaseModel):
     # (ilovelawyer-api's document-built case mind map), whose reply is JSON rather than an answer
     # a lawyer reads: auditing it for quotations and contradictions only adds a rewrite round.
     skip_legal_verify: Optional[bool] = None
+    # One plain model call for a JSON pane that reads only its own prompt (light_extraction.py):
+    # short system prompt, no tools, an output cap. Legal personas only; ignored otherwise.
+    light_extraction: Optional[bool] = None
     # Whether this turn must research before it answers (UK legal persona only; see _uk_forced_first_tool).
     # None = the server default (UK_REQUIRE_RESEARCH, on). A caller whose turn is not a legal question to be
     # answered, e.g. a one-shot structured call, sends false to opt out.
