@@ -289,11 +289,16 @@ class _CompletionsProxy:
         if not args and bedrock_fallback.should_skip_openai(self._client):
             return bedrock_fallback.chat_create(kwargs)
         try:
-            return endpoint.create(*args, **kwargs)
+            result = endpoint.create(*args, **kwargs)
         except Exception as error:
             if args or not bedrock_fallback.should_fall_back(self._client, error):
                 raise
             return bedrock_fallback.chat_create(kwargs)
+        if kwargs.get("stream") and not args:
+            # A stream can be accepted and then report no credits as its first chunk.
+            return bedrock_fallback.first_events_or_fall_back(
+                self._client, result, lambda: bedrock_fallback.chat_create(kwargs))
+        return result
 
 
 class _ChatProxy:

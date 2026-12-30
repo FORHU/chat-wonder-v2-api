@@ -88,11 +88,15 @@ def _create_or_fall_back(client, args):
     if bedrock_fallback.should_skip_openai(client):
         return _bedrock_response(args)
     try:
-        return _send(client, {**args, "store": False})
+        result = _send(client, {**args, "store": False})
     except Exception as error:
         if not bedrock_fallback.should_fall_back(client, error):
             raise
         return _bedrock_response(args)
+    if args.get("stream"):
+        # A stream can be accepted and then report no credits as its first event.
+        return bedrock_fallback.first_events_or_fall_back(client, result, lambda: _bedrock_response(args))
+    return result
 
 
 def _bedrock_response(args):
