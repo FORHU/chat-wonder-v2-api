@@ -26,6 +26,23 @@ def out_of_credits():
         "type": "insufficient_quota", "code": "insufficient_quota"})
 
 
+def no_credits_in_stream():
+    """What the SDK raises when OpenAI accepts a streamed request and then sends the no-credits
+    error as the stream's first event: a plain APIError, with no HTTP status."""
+    request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+    message = ("You have no credits remaining. Add credits to continue using the API at "
+               "https://platform.openai.com/settings/organization/billing/.")
+    return openai.APIError(message, request, body={"message": message, "type": "invalid_request_error"})
+
+
+def failing_stream(events, error):
+    """A stream that yields `events`, then raises `error` on the next read."""
+    def gen():
+        yield from events
+        raise error
+    return gen()
+
+
 def rate_limited():
     return _error(openai.RateLimitError, 429, {
         "message": "Rate limit reached for requests", "type": "requests", "code": "rate_limit_exceeded"})
@@ -91,6 +108,15 @@ class Base(unittest.TestCase):
 class DetectionTests(unittest.TestCase):
     def test_out_of_credits_is_recognised(self):
         self.assertTrue(bedrock_fallback.is_out_of_credits(out_of_credits()))
+
+    def test_no_credits_remaining_wording_is_recognised(self):
+        self.assertTrue(bedrock_fallback.is_out_of_credits(no_credits_in_stream()))
+        newer = _error(openai.RateLimitError, 429, {"message": "You have no credits remaining. Add credits."})
+        self.assertTrue(bedrock_fallback.is_out_of_credits(newer))
+
+    def test_a_connection_error_is_not(self):
+        request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+        self.assertFalse(bedrock_fallback.is_out_of_credits(openai.APIConnectionError(request=request)))
 
     def test_ordinary_rate_limit_is_not(self):
         self.assertFalse(bedrock_fallback.is_out_of_credits(rate_limited()))
@@ -345,6 +371,87 @@ class ResponsesApiTests(Base):
         self.assertEqual(result.output_text, "openai")
         self.assertIs(openai_endpoint.calls[0]["store"], False)
         self.assertEqual(self.bedrock.calls, [])
+
+
+class StreamStartTests(Base):
+    """OpenAI accepts the streamed request, then reports no credits as the stream's first event."""
+
+    def bedrock_events(self):
+        return [
+            NS(type="response.output_text.delta", delta="From Bedrock"),
+            NS(type="response.completed", response=NS(
+                model="global.openai.gpt-5.6-terra",
+                usage=NS(input_tokens=7, output_tokens=3, input_tokens_details=NS(cached_tokens=0)))),
+        ]
+
+    def responses_call(self, openai_stream):
+        endpoint = Endpoint(result=lambda kw: openai_stream)
+        client = openai_client(endpoint)
+        out = list(create_response(client, model="gpt-5.6-terra", input=[{"role": "user", "content": "q"}],
+                                   stream=True, tools=[], tool_choice="auto"))
+        return endpoint, out
+
+    def test_error_as_the_first_event_goes_to_bedrock(self):
+        self.bedrock.result = self.bedrock_events()
+        _, out = self.responses_call(failing_stream([], no_credits_in_stream()))
+        self.assertEqual([e.type for e in out], ["response.output_text.delta", "response.completed"])
+        self.assertEqual(out[0].delta, "From Bedrock")
+        self.assertIs(self.bedrock.calls[0]["store"], False)
+
+    def test_error_after_only_lead_events_goes_to_bedrock(self):
+        self.bedrock.result = self.bedrock_events()
+        lead = [NS(type="response.created"), NS(type="response.in_progress")]
+        _, out = self.responses_call(failing_stream(lead, no_credits_in_stream()))
+        self.assertEqual([e.type for e in out], ["response.output_text.delta", "response.completed"])
+
+    def test_failed_event_for_no_credits_goes_to_bedrock(self):
+        self.bedrock.result = self.bedrock_events()
+        failed = NS(type="response.failed", response=NS(error=NS(
+            code="insufficient_quota", message="You have no credits remaining.")))
+        _, out = self.responses_call(iter([NS(type="response.created"), failed]))
+        self.assertEqual(out[0].delta, "From Bedrock")
+
+    def test_later_calls_skip_openai_during_the_cooldown(self):
+        self.bedrock.result = self.bedrock_events()
+        self.responses_call(failing_stream([], no_credits_in_stream()))
+        endpoint, _ = self.responses_call(failing_stream([], no_credits_in_stream()))
+        self.assertEqual(endpoint.calls, [])
+        self.assertEqual(len(self.bedrock.calls), 2)
+
+    def test_error_after_output_has_started_is_raised(self):
+        started = [NS(type="response.created"), NS(type="response.output_text.delta", delta="Part")]
+        with self.assertRaises(openai.APIError):
+            self.responses_call(failing_stream(started, no_credits_in_stream()))
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_other_stream_errors_are_raised(self):
+        request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+        other = openai.APIError("The server had an error", request, body={"message": "The server had an error"})
+        with self.assertRaises(openai.APIError):
+            self.responses_call(failing_stream([], other))
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_without_a_bedrock_key_the_error_is_raised_as_today(self):
+        os.environ.pop("AWS_BEARER_TOKEN_BEDROCK", None)
+        with self.assertRaises(openai.APIError):
+            self.responses_call(failing_stream([], no_credits_in_stream()))
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_a_healthy_stream_is_passed_through_whole(self):
+        events = [NS(type="response.created"), NS(type="response.output_text.delta", delta="A"),
+                  NS(type="response.output_text.delta", delta="B")]
+        endpoint, out = self.responses_call(iter(events))
+        self.assertEqual([getattr(e, "delta", None) for e in out], [None, "A", "B"])
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_chat_completions_stream_error_goes_to_bedrock(self):
+        chunk = NS(model="global.openai.gpt-5.6-luna", usage=None,
+                   choices=[NS(delta=NS(content="From Bedrock", tool_calls=None), finish_reason=None)])
+        self.bedrock.result = [chunk]
+        endpoint = Endpoint(result=lambda kw: failing_stream([], no_credits_in_stream()))
+        client = llm_usage.UsageTrackingOpenAI(openai_client(endpoint))
+        out = list(client.chat.completions.create(model="gpt-4o-mini", messages=[], stream=True))
+        self.assertEqual(out[0].choices[0].delta.content, "From Bedrock")
 
 
 class TraceTranslationTests(Base):

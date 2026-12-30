@@ -87,7 +87,14 @@ BUILTIN_MODEL_MAP = {
 
 # OpenAI error codes that mean "this account cannot pay for calls", as opposed to "slow down".
 _OUT_OF_CREDIT_CODES = frozenset({"insufficient_quota"})
-_OUT_OF_CREDIT_TEXT = "exceeded your current quota"
+# The older wording ("You exceeded your current quota, ...") and the one OpenAI sends once an
+# account's prepaid credits are gone ("You have no credits remaining. Add credits to ...").
+_OUT_OF_CREDIT_TEXTS = ("exceeded your current quota", "no credits remaining")
+
+# Responses API events that come before any output. An out-of-credits error that arrives after
+# only these has produced nothing the caller could have shown, so the call can still go to
+# Bedrock (see first_events_or_fall_back).
+_LEAD_EVENT_TYPES = frozenset({"response.created", "response.queued", "response.in_progress"})
 
 # Clients pointed at these hosts are never redirected: DeepSeek has its own credits and errors,
 # and a Bedrock client is already the fallback.
@@ -236,9 +243,15 @@ def _status(error: BaseException) -> Any:
 
 
 def is_out_of_credits(error: BaseException) -> bool:
-    """OpenAI's 'no credits left' error: HTTP 429 with code insufficient_quota.
-    A plain rate limit (code rate_limit_exceeded, or none) returns False."""
-    if _status(error) != 429:
+    """OpenAI's 'no credits left' error: code insufficient_quota, or its message's wording.
+    A plain rate limit (code rate_limit_exceeded, or none) returns False.
+
+    Raised two ways. When OpenAI refuses the request, it is an HTTP 429 (RateLimitError). When
+    it accepts a streamed request and then reports the error as the stream's first event, the
+    SDK raises a plain openai.APIError, which carries no HTTP status. Any other HTTP status is
+    not this error."""
+    status = _status(error)
+    if status is not None and status != 429:
         return False
     body = _get(error, "body")
     if isinstance(body, dict) and isinstance(body.get("error"), dict):
@@ -246,8 +259,78 @@ def is_out_of_credits(error: BaseException) -> bool:
     codes = {_get(error, "code"), _get(error, "type"), _get(body, "code"), _get(body, "type")}
     if codes & _OUT_OF_CREDIT_CODES:
         return True
-    message = str(_get(body, "message") or _get(error, "message") or error or "")
-    return _OUT_OF_CREDIT_TEXT in message.lower()
+    message = str(_get(body, "message") or _get(error, "message") or error or "").lower()
+    return any(text in message for text in _OUT_OF_CREDIT_TEXTS)
+
+
+def _failed_out_of_credits(event: Any) -> bool:
+    """A Responses API `response.failed` event whose error is OpenAI's no-credits error."""
+    if _get(event, "type") != "response.failed":
+        return False
+    error = _get(_get(event, "response"), "error")
+    if error is None:
+        return False
+    codes = {_get(error, "code"), _get(error, "type")}
+    if codes & _OUT_OF_CREDIT_CODES:
+        return True
+    message = str(_get(error, "message") or "").lower()
+    return any(text in message for text in _OUT_OF_CREDIT_TEXTS)
+
+
+class _OutOfCreditsEvent(Exception):
+    """A response.failed event for no credits, raised so it takes the same path as the error."""
+
+
+def first_events_or_fall_back(client: Any, stream: Iterable, fallback) -> Iterator:
+    """`stream`, unless OpenAI reports it is out of credits before the stream has produced
+    anything: then `fallback()`, the same call on Bedrock.
+
+    A streamed request can be accepted and only then fail: OpenAI sends the no-credits error as
+    the stream's first event (the SDK raises it on the first read), after at most the Responses
+    API's lead events (response.created, response.in_progress). create() never sees that error,
+    so without this the turn fails although Bedrock is set up. Reads the stream up to its first
+    event that is not a lead event; an out-of-credits error up to there goes to Bedrock (and starts
+    the cooldown, as any fallback does). An error after that, or any other error, is raised as
+    before: by then the caller may already have shown part of the answer."""
+    iterator = iter(stream)
+    held = []
+    try:
+        while True:
+            try:
+                event = next(iterator)
+            except StopIteration:
+                return iter(held)
+            if _failed_out_of_credits(event):
+                raise _OutOfCreditsEvent(str(_get(_get(_get(event, "response"), "error"), "message") or ""))
+            held.append(event)
+            if _get(event, "type") not in _LEAD_EVENT_TYPES:
+                break
+    except _OutOfCreditsEvent:
+        if not (enabled() and is_openai_client(client)):
+            return _resume(held + [event], iterator)
+        _start_cooldown()
+        _close(stream)
+        return fallback()
+    except Exception as error:
+        if not should_fall_back(client, error):
+            raise
+        _close(stream)
+        return fallback()
+    return _resume(held, iterator)
+
+
+def _resume(held: list, iterator: Iterator) -> Iterator:
+    yield from held
+    yield from iterator
+
+
+def _close(stream: Any) -> None:
+    close = _get(stream, "close")
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
 
 
 def is_openai_client(client: Any) -> bool:
@@ -272,15 +355,19 @@ def should_skip_openai(client: Any) -> bool:
 def should_fall_back(client: Any, error: BaseException) -> bool:
     """True when `error` from `client` means OpenAI is out of credits and Bedrock is set up.
     Starts the cooldown as a side effect."""
-    global _openai_out_until
     if not (enabled() and is_openai_client(client) and is_out_of_credits(error)):
         return False
+    _start_cooldown()
+    return True
+
+
+def _start_cooldown() -> None:
+    global _openai_out_until
     seconds = _cooldown_seconds()
     if seconds > 0:
         _openai_out_until = time.monotonic() + seconds
     log.warning("[bedrock-fallback] OpenAI reports no credits left; using Bedrock%s",
                 f" for the next {int(seconds)}s" if seconds > 0 else "")
-    return True
 
 
 # ---------------------------------------------------------------------------
