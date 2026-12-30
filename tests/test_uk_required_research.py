@@ -83,7 +83,7 @@ class ChainTests(unittest.TestCase):
         messages = [{"role": "user", "content": QUESTION}]
         with patch.object(the_server, "execute_function_call", return_value={"success": True, "legislation": [], "case_law": []}):
             return lrc.run_function_chain_responses(
-                state, messages, session_id=None, tools=MANIFEST, query=QUESTION, model="m", reasoning_effort="low",
+                state, messages, session_id=None, tools=MANIFEST, query=QUESTION, model="gpt-5.6-luna", reasoning_effort="low",
                 auto_approval=True, **kwargs,
             )
 
@@ -132,14 +132,14 @@ class ChainTests(unittest.TestCase):
             model_router,
             "decide_tool_model",
             side_effect=[
-                {"model": "overridden-model", "decision_source": "tool_override", "confidence": None},
-                {"model": "m", "decision_source": "default", "confidence": None},
+                {"model": "gpt-5.6-terra", "decision_source": "tool_override", "confidence": None},
+                {"model": "gpt-5.6-luna", "decision_source": "default", "confidence": None},
             ],
         ):
             self._run(client)
         self.assertEqual(
             self._models(client),
-            ["m", "overridden-model", "m"],
+            ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
             "call 1: turn default (no tool has run yet); call 2: the override, scoped to the "
             "one call after the overridden tool; call 3: back to the turn default, not stuck on "
             "the override from call 2's tool.",

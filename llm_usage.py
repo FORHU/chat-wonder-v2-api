@@ -68,8 +68,15 @@ class TurnUsage:
         *,
         routing_mode: Optional[str] = None,
         decision_source: Optional[str] = None,
+        long_context: Optional[bool] = None,
     ) -> None:
         """Add one call's usage. Accepts Chat Completions and Responses shapes.
+
+        `long_context` (video analysis): True when this one request's own input passed the model's
+        long-context price line, False when it didn't. Calls of each kind get their own by_model
+        row carrying `long_context`, so ilovelawyer-api can price every call at its own rate
+        rather than judging a row that sums several calls by its total. None (every other call
+        site) keeps one row per model, exactly as before.
 
         `routing_mode`/`decision_source` are CW-9's addition (chat-wonder-v2-api#150): which
         routing_overrides.py mode was in effect and what model_router.py decided, for this
@@ -87,13 +94,15 @@ class TurnUsage:
             cached = _int(_get(details, "cached_tokens"))
             total = _int(_get(usage, "total_tokens")) or prompt + completion
             key = model or "unknown"
+            row_key = key if long_context is None else f"{key}\x00{'long' if long_context else 'base'}"
             with self._lock:
                 routing_mode = routing_mode if routing_mode is not None else self._default_routing_mode
                 decision_source = decision_source if decision_source is not None else self._default_decision_source
                 row = self._by_model.setdefault(
-                    key, {"prompt_tokens": 0, "cached_input_tokens": 0,
-                          "completion_tokens": 0, "total_tokens": 0, "calls": 0,
-                          "routing_mode": None, "decision_source": None})
+                    row_key, {"model": key, "long_context": long_context,
+                              "prompt_tokens": 0, "cached_input_tokens": 0,
+                              "completion_tokens": 0, "total_tokens": 0, "calls": 0,
+                              "video_seconds": 0.0, "routing_mode": None, "decision_source": None})
                 row["prompt_tokens"] += prompt
                 row["cached_input_tokens"] += cached
                 row["completion_tokens"] += completion
@@ -106,13 +115,60 @@ class TurnUsage:
         except Exception:
             pass
 
+    def add_video(self, model: str, video_seconds: float, output_tokens: int) -> None:
+        """Add one call to a model billed by seconds of video read plus output tokens (TwelveLabs
+        Pegasus on Bedrock, the video analysis backup's sound notes). Its by_model row carries
+        `video_seconds`, which ilovelawyer-api prices per second."""
+        try:
+            seconds = max(0.0, float(video_seconds or 0))
+            completion = _int(output_tokens)
+            with self._lock:
+                row = self._by_model.setdefault(
+                    model, {"model": model, "long_context": None,
+                            "prompt_tokens": 0, "cached_input_tokens": 0,
+                            "completion_tokens": 0, "total_tokens": 0, "calls": 0,
+                            "video_seconds": 0.0, "routing_mode": None, "decision_source": None})
+                row["completion_tokens"] += completion
+                row["total_tokens"] += completion
+                row["video_seconds"] = round(row.get("video_seconds", 0.0) + seconds, 3)
+                row["calls"] += 1
+        except Exception:
+            pass
+
+    def merge(self, other: "TurnUsage") -> None:
+        """Adds every row of `other` to this turn (video analysis keeps each attempt's calls apart
+        until it knows whether they are charged)."""
+        with other._lock:
+            rows = [dict(r) for r in other._by_model.values()]
+            passes = other.pass_count
+        with self._lock:
+            for r in rows:
+                lc = r.get("long_context")
+                row_key = r["model"] if lc is None else f"{r['model']}\x00{'long' if lc else 'base'}"
+                mine = self._by_model.setdefault(
+                    row_key, {"model": r["model"], "long_context": lc,
+                              "prompt_tokens": 0, "cached_input_tokens": 0,
+                              "completion_tokens": 0, "total_tokens": 0, "calls": 0,
+                              "video_seconds": 0.0, "routing_mode": None, "decision_source": None})
+                for k in ("prompt_tokens", "cached_input_tokens", "completion_tokens", "total_tokens", "calls"):
+                    mine[k] += r.get(k, 0)
+                mine["video_seconds"] = round(mine.get("video_seconds", 0.0) + (r.get("video_seconds") or 0.0), 3)
+                for k in ("routing_mode", "decision_source"):
+                    if r.get(k) is not None:
+                        mine[k] = r[k]
+            self.pass_count += passes
+
+    def is_empty(self) -> bool:
+        with self._lock:
+            return not self._by_model
+
     def add_pass(self) -> None:
         with self._lock:
             self.pass_count += 1
 
     def to_dict(self) -> dict:
         with self._lock:
-            by_model = [{"model": m, **row} for m, row in self._by_model.items()]
+            by_model = [dict(row) for row in self._by_model.values()]
             passes = self.pass_count
         by_model.sort(key=lambda r: r["prompt_tokens"], reverse=True)
         totals = {k: sum(r[k] for r in by_model) for k in
@@ -135,7 +191,9 @@ class TurnUsage:
                  "cached_input_tokens": r["cached_input_tokens"],
                  "completion_tokens": r["completion_tokens"],
                  "total_tokens": r["total_tokens"], "calls": r["calls"],
-                 "routing_mode": r.get("routing_mode"), "decision_source": r.get("decision_source")}
+                 "routing_mode": r.get("routing_mode"), "decision_source": r.get("decision_source"),
+                 **({"long_context": r["long_context"]} if r.get("long_context") is not None else {}),
+                 **({"video_seconds": r["video_seconds"]} if r.get("video_seconds") else {})}
                 for r in by_model
             ],
         }
@@ -210,7 +268,7 @@ class _CompletionsProxy:
             kwargs["stream_options"] = {"include_usage": True}
         billed_call = tier_routing.authorize(kwargs, responses=False)
         endpoint = self._client.with_options(max_retries=0).chat.completions if billed_call else self._inner
-        result = endpoint.create(*args, **kwargs)
+        result = self._create_or_fall_back(endpoint, args, kwargs)
         if billed_call and not streaming:
             billed_call.settle(_get(result, "usage"), _get(result, "model"))
         try:
@@ -221,6 +279,25 @@ class _CompletionsProxy:
             turn.add(_get(result, "usage"), _get(result, "model") or kwargs.get("model"))
         except Exception:
             pass
+        return result
+
+    def _create_or_fall_back(self, endpoint, args, kwargs):
+        """endpoint.create, or the same call on Amazon Bedrock when OpenAI is out of credits
+        (bedrock_fallback). A Bedrock result reports its model as "bedrock/<id>", so the usage
+        recorded below shows which provider answered."""
+        import bedrock_fallback
+        if not args and bedrock_fallback.should_skip_openai(self._client):
+            return bedrock_fallback.chat_create(kwargs)
+        try:
+            result = endpoint.create(*args, **kwargs)
+        except Exception as error:
+            if args or not bedrock_fallback.should_fall_back(self._client, error):
+                raise
+            return bedrock_fallback.chat_create(kwargs)
+        if kwargs.get("stream") and not args:
+            # A stream can be accepted and then report no credits as its first chunk.
+            return bedrock_fallback.first_events_or_fall_back(
+                self._client, result, lambda: bedrock_fallback.chat_create(kwargs))
         return result
 
 
@@ -244,7 +321,35 @@ class UsageTrackingOpenAI:
         return getattr(self._client, name)
 
 
+# One OpenAI client per set of options for the whole process (Legal Terminal plan, change 18).
+# Building a client per turn threw away its HTTP connection pool, so every turn paid for a new TLS
+# connection to the API. The client is thread-safe; only the light usage wrapper is per call.
+_CLIENTS: dict = {}
+_CLIENTS_LOCK = threading.Lock()
+_MAX_CLIENTS = 16
+
+
+def _client_key(factory, kwargs: dict):
+    try:
+        # The class is part of the key, so a test that patches openai.OpenAI gets its own fake.
+        key = (factory, tuple(sorted(kwargs.items())))
+        hash(key)
+        return key
+    except TypeError:
+        return None
+
+
 def make_openai_client(**kwargs) -> UsageTrackingOpenAI:
     from openai import OpenAI
 
-    return UsageTrackingOpenAI(OpenAI(**kwargs))
+    key = _client_key(OpenAI, kwargs)
+    if key is None:
+        return UsageTrackingOpenAI(OpenAI(**kwargs))
+    with _CLIENTS_LOCK:
+        client = _CLIENTS.get(key)
+        if client is None:
+            if len(_CLIENTS) >= _MAX_CLIENTS:
+                # A rotated key leaves its old client behind; drop the oldest rather than grow.
+                _CLIENTS.pop(next(iter(_CLIENTS)))
+            client = _CLIENTS[key] = OpenAI(**kwargs)
+    return UsageTrackingOpenAI(client)

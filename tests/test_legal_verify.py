@@ -348,6 +348,23 @@ class ChainRefineTests(unittest.TestCase):
         self.assertEqual(len(client.calls), 2)
         self._assert_second_call_saw_feedback(client.calls[1]["messages"])
 
+    def test_intake_only_delivers_the_question_after_the_case_tool_returns(self):
+        name = "create_case"
+        draft, final = "Where did you work?", "When were you last paid?"
+        cc_call = SimpleNamespace(function=SimpleNamespace(name=name, arguments="{}"))
+        cc_delta = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(tool_calls=[cc_call]))])
+        resp_item = SimpleNamespace(type="function_call", name=name, call_id="call_1", arguments="{}")
+        resp_delta = SimpleNamespace(type="response.output_item.done", item=resp_item, output_index=1)
+        for chain, stream, tool_delta in (
+            (srv.streaming_run_function_chain, _cc_text_stream, cc_delta),
+            (legal_responses_chain.streaming_run_function_chain_responses, _resp_text_stream, resp_delta),
+        ):
+            with self.subTest(chain=chain.__name__), patch.object(srv, "execute_function_call", return_value={}):
+                client = _FakeClient([stream(draft) + [tool_delta], stream(final)], lambda chunks: chunks)
+                chunks = _collect(chain(_state(client), list(self.MSGS), max_chains=3, tools=[], auto_approval=True, persona="intake_kr"))
+                delivered = chunks[chunks.index(DRAFT_DISCARD) + 1:]
+                self.assertEqual("".join(c for c in delivered if not c.startswith("[TRACE]")), final)
+
     def test_responses_sync_revises_once(self):
         client = _FakeClient([BAD, GOOD], _resp_text_stream)
         state = _state(client)

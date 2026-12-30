@@ -105,5 +105,54 @@ class GenerateDecisionRecordsTests(unittest.TestCase):
         self.assertIsNone(srv._generate_decision_records("q", ANSWER, POOL, [], state))
 
 
+class AnalysisLanguageTests(unittest.TestCase):
+    """The decision records and the reasoning explanation are written in the caller's analysis
+    language, not whatever language the chat answer happened to be in."""
+
+    def _prompt(self, fn, client, **session):
+        state = _state(client, CASE_DOCS, MANIFEST)
+        for key, value in session.items():
+            setattr(state, key, value)
+        if fn is srv._generate_reasoning_explanation:
+            fn("q", ANSWER, POOL, [{"name": "search_law", "args": {}, "summary": "s"}], state)
+        else:
+            fn("q", ANSWER, POOL, [], state)
+        return client.calls[0]["messages"][1]["content"]
+
+    def test_decisions_prompt_names_the_analysis_language(self):
+        prompt = self._prompt(srv._generate_decision_records, _FakeClient(json.dumps(GOOD_RECORD)),
+                              analysis_language="ko", reply_language="en")
+        self.assertIn("in Korean", prompt)
+        self.assertNotIn("in English, even", prompt)
+        # anchor and quotes must stay verbatim, so the prompt has to say they are never translated
+        self.assertIn("never translate", prompt)
+
+    def test_analysis_language_falls_back_to_reply_language(self):
+        prompt = self._prompt(srv._generate_decision_records, _FakeClient(json.dumps(GOOD_RECORD)),
+                              reply_language="tl")
+        self.assertIn("in Tagalog (Filipino)", prompt)
+
+    def test_no_language_signal_leaves_the_prompt_unchanged(self):
+        prompt = self._prompt(srv._generate_decision_records, _FakeClient(json.dumps(GOOD_RECORD)))
+        self.assertNotIn("OUTPUT LANGUAGE", prompt)
+
+    def test_unknown_language_is_ignored(self):
+        prompt = self._prompt(srv._generate_decision_records, _FakeClient(json.dumps(GOOD_RECORD)),
+                              analysis_language="xx", reply_language="")
+        self.assertNotIn("OUTPUT LANGUAGE", prompt)
+
+    def test_region_suffix_and_fil_alias_are_normalised(self):
+        for code, name in (("ko-KR", "Korean"), ("fil", "Tagalog (Filipino)"), ("EN-GB", "English")):
+            with self.subTest(code=code):
+                prompt = self._prompt(srv._generate_decision_records, _FakeClient(json.dumps(GOOD_RECORD)),
+                                      analysis_language=code)
+                self.assertIn(f"in {name}", prompt)
+
+    def test_reasoning_explanation_follows_the_same_language(self):
+        client = _FakeClient(json.dumps({"reasoning": "r"}))
+        prompt = self._prompt(srv._generate_reasoning_explanation, client, analysis_language="ko")
+        self.assertIn("OUTPUT LANGUAGE", prompt)
+        self.assertIn("in Korean", prompt)
+
 if __name__ == "__main__":
     unittest.main()

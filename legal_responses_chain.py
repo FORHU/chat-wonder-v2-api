@@ -30,14 +30,17 @@ import uuid
 from types import SimpleNamespace
 from typing import List, Optional
 
+import bedrock_fallback
 import decisions_research
 import llm_usage
 import routing_overrides
 import model_registry
+from chain_output import JSON_OBJECT_PERSONAS, output_format_args, tool_limit_instruction
 import ai_model_policy
 import model_router
+import prompt_cache
 import tier_routing
-from legal_verify import DRAFT_DISCARD, Verifier, inject_verifier_feedback, verifier_trace_text
+from legal_verify import DRAFT_DISCARD, Verifier, inject_verifier_feedback, self_check_label, verifier_trace_text
 
 
 def create_response(client, **args):
@@ -52,15 +55,20 @@ def create_response(client, **args):
     This does not remove OpenAI's own short-lived abuse-monitoring copy; that needs
     Zero Data Retention on the OpenAI account. test_responses_store.py fails if a
     direct responses.create call is added anywhere else.
+
+    When OpenAI answers that the account is out of credits, the same call goes to the
+    matching OpenAI model on Amazon Bedrock instead (bedrock_fallback), still with
+    store=False; its usage is recorded under "bedrock/<model id>".
     """
     turn = llm_usage.current()  # captured now: a stream may be consumed on another thread
     if model_registry.current_routing_tenant():
         model = model_registry.resolve_model(None, args.get("model"))
         args["model"] = ai_model_policy.FALLBACK if model_registry.is_deepseek_model(model) else model
+    prompt_cache.apply(args.get("model"), args)
     billed_call = tier_routing.authorize(args, responses=True)
     if billed_call:
         client = client.with_options(max_retries=0)
-    result = client.responses.create(**{**args, "store": False})
+    result = _create_or_fall_back(client, args)
     if billed_call and not args.get("stream"):
         billed_call.settle(getattr(result, "usage", None), getattr(result, "model", None))
     try:
@@ -70,6 +78,37 @@ def create_response(client, **args):
     except Exception:
         pass
     return result
+
+
+def _send(client, args):
+    """The one Responses API request in this app, for OpenAI and Bedrock alike."""
+    return client.responses.create(**args)
+
+
+def _create_or_fall_back(client, args):
+    """OpenAI first; Amazon Bedrock when OpenAI is out of credits (see bedrock_fallback)."""
+    if bedrock_fallback.should_skip_openai(client):
+        return _bedrock_response(args)
+    try:
+        result = _send(client, {**args, "store": False})
+    except Exception as error:
+        if not bedrock_fallback.should_fall_back(client, error):
+            raise
+        return _bedrock_response(args)
+    if args.get("stream"):
+        # A stream can be accepted and then report no credits as its first event.
+        return bedrock_fallback.first_events_or_fall_back(client, result, lambda: _bedrock_response(args))
+    return result
+
+
+def _bedrock_response(args):
+    bedrock_args = {**bedrock_fallback.responses_args(args), "store": False}
+    bedrock = bedrock_fallback.get_client()
+    result, model = bedrock_fallback.call_with_retry(lambda **kw: _send(bedrock, kw), bedrock_args, responses=True)
+    name = bedrock_fallback.label(model)
+    if bedrock_args.get("stream"):
+        return bedrock_fallback.relabel_events(result, name)
+    return bedrock_fallback.relabel_result(result, name)
 
 
 def _tracked_events(stream, turn, billed_call=None):
@@ -153,7 +192,7 @@ def items_to_chat_messages(input_items: List[dict]) -> List[dict]:
     return messages
 
 
-def _deepseek_completions_events(client, model: str, messages: List[dict], chat_completions_tools: Optional[list]):
+def _deepseek_completions_events(client, model: str, messages: List[dict], chat_completions_tools: Optional[list], *, persona=None):
     """Runs one call on DeepSeek's Chat Completions endpoint and yields synthetic events in the
     same two shapes apply_responses_event already understands (response.output_item.added /
     response.function_call_arguments.delta / response.output_text.delta) -- so the loop in
@@ -168,6 +207,7 @@ def _deepseek_completions_events(client, model: str, messages: List[dict], chat_
     events below already fully reconstruct each call.
     """
     args = {"model": model, "messages": messages, "stream": True, "stream_options": {"include_usage": True}}
+    args.update(output_format_args(persona))
     if chat_completions_tools:
         args["tools"] = chat_completions_tools
         args["tool_choice"] = "auto"
@@ -391,6 +431,7 @@ def run_function_chain_responses(
         _prefill_uk_pleading_authorities,
     )
 
+    structured = persona in JSON_OBJECT_PERSONAS
     available_manifest = to_responses_tools(tools if tools is not None else _context.fun_manifest)
     # Require this tool on the first model call only (see the_server._uk_forced_first_tool).
     _force_first = [force_first_tool if _manifest_has_tool(available_manifest, force_first_tool) else None]
@@ -417,11 +458,12 @@ def run_function_chain_responses(
             client = model_registry.get_client(_current_model, state.openai_client, persona=persona)
             chat_tools = tools if tools is not None else _context.fun_manifest
             llm_usage.current().add_pass()
-            return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools)
+            return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools, persona=persona)
         args = {
             "model": _current_model or _context.model,
             "input": items,
             "stream": True,
+            **output_format_args(persona, responses=True),
         }
         if reasoning_effort and reasoning_effort != "none":
             args["reasoning"] = {"effort": reasoning_effort}
@@ -465,7 +507,9 @@ def run_function_chain_responses(
         _current_model = model
 
         function_call = _first_pending_call(pending_calls)
-        last_response, _xai_reason = _strip_reason_line(last_response.strip())
+        _xai_reason = None
+        if not structured:
+            last_response, _xai_reason = _strip_reason_line(last_response.strip())
 
         if not function_call and last_response:
             preview = last_response[:200].replace("\n", " ")
@@ -502,7 +546,7 @@ def run_function_chain_responses(
                 _tool_summary += f" {_args_desc}"
             broadcast_trace("cognition", "\n".join(_why_lines), session_id, summary=_tool_summary)
 
-        if last_response.strip():
+        if last_response.strip() and (not structured or not function_call):
             full_response = last_response.strip()
 
         if not function_call:
@@ -618,18 +662,10 @@ def run_function_chain_responses(
         try:
             args = {
                 "model": model or _context.model,
+                **output_format_args(persona, responses=True),
                 "input": input_items + [{
                     "role": "system",
-                    "content": (
-                        "[Constraints]\nYou have reached the maximum number of tool calls "
-                        "for this turn. Do NOT call any more tools, and do NOT narrate this "
-                        "limit anywhere in your prose answer. Write the best answer possible "
-                        "from the information already gathered above. If any document, "
-                        "authority, or issue could not be reviewed in time, list it under a "
-                        "final \"## Not Yet Reviewed\" section as a plain bullet list — do not "
-                        "mention tool calls, turn limits, or this constraint anywhere else in "
-                        "the answer."
-                    ),
+                    "content": tool_limit_instruction(persona),
                 }],
             }
             if reasoning_effort and reasoning_effort != "none":
@@ -667,17 +703,20 @@ async def streaming_run_function_chain_responses(
     not tied to Chat Completions' event shape) to bridge the Responses stream.
     """
     from the_server import (
+        INTAKE_PERSONAS,
         _astream_llm,
         _context,
         _describe_tool_args,
         _summarize_tool_result,
         _trace_count_for_result,
-        _trace_label_for_call,
+        _trace_step_label,
+        _session_trace_language,
         broadcast_trace,
         execute_function_call,
         _prefill_uk_pleading_authorities,
     )
 
+    structured = persona in JSON_OBJECT_PERSONAS
     available_manifest = to_responses_tools(tools if tools is not None else _context.fun_manifest)
     # Require this tool on the first model call only (see the_server._uk_forced_first_tool).
     _force_first = [force_first_tool if _manifest_has_tool(available_manifest, force_first_tool) else None]
@@ -703,11 +742,12 @@ async def streaming_run_function_chain_responses(
             client = model_registry.get_client(_current_model, state.openai_client, persona=persona)
             chat_tools = tools if tools is not None else _context.fun_manifest
             llm_usage.current().add_pass()
-            return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools)
+            return _deepseek_completions_events(client, _current_model, items_to_chat_messages(items), chat_tools, persona=persona)
         args = {
             "model": _current_model or _context.model,
             "input": items,
             "stream": True,
+            **output_format_args(persona, responses=True),
         }
         if reasoning_effort and reasoning_effort != "none":
             args["reasoning"] = {"effort": reasoning_effort}
@@ -746,6 +786,9 @@ async def streaming_run_function_chain_responses(
         async for event in _astream_llm(perform_responses_call, input_items):
             delta_text = apply_responses_event(event, pending_calls)
             if not delta_text:
+                continue
+            if structured:
+                last_response += delta_text
                 continue
             part = delta_text.replace("~", "-")
             if not _xai_first_line_done:
@@ -844,7 +887,12 @@ async def streaming_run_function_chain_responses(
             broadcast_trace("cognition", "\n".join(_why_lines), session_id, summary=_tool_summary)
             await asyncio.sleep(0)
 
-        if last_response.strip():
+        if function_call and persona in INTAKE_PERSONAS and last_response.strip():
+            # The client receives the final reply after the tool has returned. Discard any
+            # preliminary prose already buffered for this pass, including provisional questions.
+            yield DRAFT_DISCARD
+            full_response = ""
+        elif last_response.strip() and (not structured or not function_call):
             full_response = last_response.strip()
 
         if _verify_step_id and last_response.strip():
@@ -857,11 +905,13 @@ async def streaming_run_function_chain_responses(
             # Verify→refine: give the model one chance to fix citations the finalizer
             # would otherwise silently gate. Needs a spare iteration to revise in.
             feedback = (
-                verify(full_response, refine_round)
+                (await asyncio.to_thread(verify, full_response, refine_round))
                 if (verify and full_response and iteration < _budget - 1)
                 else None
             )
             if not feedback:
+                if structured and full_response:
+                    yield full_response
                 break
             refine_round += 1
             _vt, _vs = verifier_trace_text(feedback, refine_round)
@@ -872,7 +922,7 @@ async def streaming_run_function_chain_responses(
             yield DRAFT_DISCARD
             _discarded_draft = full_response
             _verify_step_id = f"verify:{refine_round}"
-            yield f"[TRACE]{json.dumps({'id': _verify_step_id, 'phase': 'start', 'tool': 'self_check', 'label': f'Self-check: revising {feedback.summary}'})}[/TRACE]"
+            yield f"[TRACE]{json.dumps({'id': _verify_step_id, 'phase': 'start', 'tool': 'self_check', 'label': self_check_label(feedback, _session_trace_language(session_id))})}[/TRACE]"
             inject_verifier_feedback(input_items, full_response, feedback)
             continue
 
@@ -926,7 +976,7 @@ async def streaming_run_function_chain_responses(
         )
         await asyncio.sleep(0)
         _trace_step_id = f"{iteration}:{function_call['name']}"
-        yield f"[TRACE]{json.dumps({'id': _trace_step_id, 'phase': 'start', 'tool': function_call['name'], 'label': _trace_label_for_call(function_call['name'], cur_args if isinstance(cur_args, dict) else {})})}[/TRACE]"
+        yield f"[TRACE]{json.dumps({'id': _trace_step_id, 'phase': 'start', 'tool': function_call['name'], 'label': _trace_step_label(session_id, function_call['name'], cur_args if isinstance(cur_args, dict) else {})})}[/TRACE]"
 
         funcall_chains.append({"name": function_call["name"], "args": cur_args})
         result = await asyncio.to_thread(execute_function_call, function_call, session_id=session_id)
@@ -971,7 +1021,7 @@ async def streaming_run_function_chain_responses(
         if _prefetched:
             for _pf in _deliver_prefetched(_prefetched, input_items, funcall_chains, tool_log, prefetched_keys, _summarize_tool_result):
                 _pf_id = f"{iteration}:prefetch:{_pf['call_id']}"
-                yield f"[TRACE]{json.dumps({'id': _pf_id, 'phase': 'start', 'tool': 'legislation_get_section', 'label': _trace_label_for_call('legislation_get_section', _pf['args'])})}[/TRACE]"
+                yield f"[TRACE]{json.dumps({'id': _pf_id, 'phase': 'start', 'tool': 'legislation_get_section', 'label': _trace_step_label(session_id, 'legislation_get_section', _pf['args'])})}[/TRACE]"
                 yield f"[TRACE]{json.dumps({'id': _pf_id, 'phase': 'result', 'tool': 'legislation_get_section', 'count': _trace_count_for_result('legislation_get_section', _pf['result'])})}[/TRACE]"
         input_items.append({
             "role": "system",
@@ -982,18 +1032,10 @@ async def streaming_run_function_chain_responses(
         try:
             args = {
                 "model": model or _context.model,
+                **output_format_args(persona, responses=True),
                 "input": input_items + [{
                     "role": "system",
-                    "content": (
-                        "[Constraints]\nYou have reached the maximum number of tool calls "
-                        "for this turn. Do NOT call any more tools, and do NOT narrate this "
-                        "limit anywhere in your prose answer. Write the best answer possible "
-                        "from the information already gathered above. If any document, "
-                        "authority, or issue could not be reviewed in time, list it under a "
-                        "final \"## Not Yet Reviewed\" section as a plain bullet list — do not "
-                        "mention tool calls, turn limits, or this constraint anywhere else in "
-                        "the answer."
-                    ),
+                    "content": tool_limit_instruction(persona),
                 }],
             }
             if reasoning_effort and reasoning_effort != "none":
