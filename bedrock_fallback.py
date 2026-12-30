@@ -41,9 +41,10 @@ Configuration (environment):
     BEDROCK_FALLBACK_FORCE             For testing only: true sends every call straight to Bedrock,
                                        as if OpenAI were out of credits. Default off.
 
-Not covered: image edits and audio transcription (Bedrock has no equivalent of those OpenAI
-endpoints) and the opt-in Decisions API prefetch. They fail as they do today when OpenAI is out of
-credits.
+Not covered: image edits (Bedrock has no equivalent of that OpenAI endpoint) and the opt-in
+Decisions API prefetch. They fail as they do today when OpenAI is out of credits. Audio
+transcription has no Bedrock equivalent either: audio_transcription uses Amazon Transcribe as its
+backup instead, on this module's switch.
 
 Usage from a fallback call is recorded like any other call, under the model name
 "bedrock/<bedrock model id>", so the usage ledger shows which provider answered.
