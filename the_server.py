@@ -29,6 +29,7 @@ import contextvars
 import llm_usage
 from llm_usage import make_openai_client
 import model_registry
+import prompt_cache
 import model_router
 import routing_overrides
 import tier_routing
@@ -571,6 +572,10 @@ class ChatRequest(BaseModel):
     csets: Optional[int] = None
     case_document_ids: Optional[List[str]] = None
     case_document_chunk_ids: Optional[List[str]] = None
+    # OpenAI prompt-cache key for this turn (prompt_cache.py), e.g. "case:<id>": ilovelawyer-api
+    # sends the same one on every pane call for a case, so those calls share one cached prompt
+    # opening. A plain id only; anything else is ignored.
+    prompt_cache_key: Optional[str] = None
     # Every attached document's id/name/category, regardless of whether its chunks were
     # selected into this turn's context — see docs/adr/0005. Lets the model know an exhibit
     # exists (and fetch it via get_case_document) even when it didn't make the relevance cut.
@@ -3399,7 +3404,7 @@ def run_function_chain(state, messages: list, max_chains: int = 7, session_id: s
             # argument fragments interleaved into one invalid JSON blob,
             # which fails to parse and makes the model retry forever.
             args["parallel_tool_calls"] = False
-        args = model_registry.shape_chat_args(_model, args)
+        args = prompt_cache.apply(_model, model_registry.shape_chat_args(_model, args))
         llm_usage.current().add_pass()
         client = model_registry.get_client(_model, state.openai_client, persona=persona)
         return client.chat.completions.create(**args)
@@ -4527,7 +4532,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
         if _telemetry_on:
             args["logprobs"] = True
             args["top_logprobs"] = 5
-        args = model_registry.shape_chat_args(_model, args)
+        args = prompt_cache.apply(_model, model_registry.shape_chat_args(_model, args))
         llm_usage.current().add_pass()
         client = model_registry.get_client(_model, state.openai_client, persona=persona)
         return client.chat.completions.create(**args)
@@ -5069,6 +5074,7 @@ def _wants_extra(request, name: str) -> bool:
 
 def _chat(request: ChatRequest):
     llm_usage.start_turn()
+    prompt_cache.bind(request.prompt_cache_key)
     _t_start = time.time()
     session_id = request.session_id
     if request.case_id:
@@ -5627,6 +5633,7 @@ async def chat_stream(websocket: WebSocket):
                 await websocket.close(code=1008)
                 return
             llm_usage.start_turn()
+            prompt_cache.bind(None)
 
             if msg_type == "approve":
                 session_id = data.get("session_id")
@@ -5768,6 +5775,7 @@ async def chat_stream(websocket: WebSocket):
                 data.pop("audio_overview_language", None)
             try:
                 request = ChatRequest(**{k: v for k, v in data.items() if k in ChatRequest.model_fields})
+                prompt_cache.bind(request.prompt_cache_key)
             except ValidationError as exc:
                 if not any(error["loc"] == ("audio_overview_language",) for error in exc.errors(include_input=False)):
                     raise
