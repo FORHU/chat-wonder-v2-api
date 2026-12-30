@@ -321,7 +321,35 @@ class UsageTrackingOpenAI:
         return getattr(self._client, name)
 
 
+# One OpenAI client per set of options for the whole process (Legal Terminal plan, change 18).
+# Building a client per turn threw away its HTTP connection pool, so every turn paid for a new TLS
+# connection to the API. The client is thread-safe; only the light usage wrapper is per call.
+_CLIENTS: dict = {}
+_CLIENTS_LOCK = threading.Lock()
+_MAX_CLIENTS = 16
+
+
+def _client_key(factory, kwargs: dict):
+    try:
+        # The class is part of the key, so a test that patches openai.OpenAI gets its own fake.
+        key = (factory, tuple(sorted(kwargs.items())))
+        hash(key)
+        return key
+    except TypeError:
+        return None
+
+
 def make_openai_client(**kwargs) -> UsageTrackingOpenAI:
     from openai import OpenAI
 
-    return UsageTrackingOpenAI(OpenAI(**kwargs))
+    key = _client_key(OpenAI, kwargs)
+    if key is None:
+        return UsageTrackingOpenAI(OpenAI(**kwargs))
+    with _CLIENTS_LOCK:
+        client = _CLIENTS.get(key)
+        if client is None:
+            if len(_CLIENTS) >= _MAX_CLIENTS:
+                # A rotated key leaves its old client behind; drop the oldest rather than grow.
+                _CLIENTS.pop(next(iter(_CLIENTS)))
+            client = _CLIENTS[key] = OpenAI(**kwargs)
+    return UsageTrackingOpenAI(client)
