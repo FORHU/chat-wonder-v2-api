@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.error
 from datetime import datetime, date
 from llm_usage import make_openai_client
+import audio_transcription
 import tier_routing
 
 # Simple in-memory cache with TTL
@@ -2838,9 +2839,8 @@ def analyze_document(s3_key: str, filename: str = None) -> dict:
                 return {"success": False, "error": "OpenAI API key required for audio transcription."}
             try:
                 client = make_openai_client(api_key=api_key)
-                with open(tmp_path, "rb") as audio_file:
-                    transcription = client.audio.transcriptions.create(model="whisper-1", file=audio_file)
-                extracted_text = transcription.text
+                # Whisper, or Amazon Transcribe while OpenAI is out of credits.
+                extracted_text = audio_transcription.transcribe(client, tmp_path, s3_key=s3_key, filename=fname)
             except Exception as e:
                 return {"success": False, "error": f"Audio transcription failed: {e}"}
 
@@ -2980,7 +2980,7 @@ _KR_ANALYSIS_GUIDE = (
 )
 
 
-def _extract_document_text(path: str, fname: str, contents: bytes) -> dict:
+def _extract_document_text(path: str, fname: str, contents: bytes, s3_key: str = "") -> dict:
     """Text of an uploaded document (txt, pdf, docx, image OCR, audio transcript). {"text": ...} or {"error": ...}.
 
     Tenant-agnostic — shared by analyze_document_uk and analyze_document_kr (PH's analyze_document
@@ -3043,8 +3043,8 @@ def _extract_document_text(path: str, fname: str, contents: bytes) -> dict:
         client = make_openai_client(api_key=api_key)
         try:
             if ext in (".mp3", ".wav", ".m4a", ".mp4"):
-                with open(path, "rb") as audio_file:
-                    return {"text": client.audio.transcriptions.create(model="whisper-1", file=audio_file).text}
+                # Whisper, or Amazon Transcribe while OpenAI is out of credits.
+                return {"text": audio_transcription.transcribe(client, path, s3_key=s3_key, filename=fname)}
             import base64, mimetypes
             if ext == ".heic":
                 try:
@@ -3092,7 +3092,7 @@ def analyze_document_uk(s3_key: str = None, filename: str = None) -> dict:
         if len(contents) > _DOC_ANALYSIS_MAX_BYTES:
             return {"success": False, "error": "File too large. Maximum allowed size is 20MB."}
 
-        extracted = _extract_document_text(tmp_path, fname, contents)
+        extracted = _extract_document_text(tmp_path, fname, contents, s3_key)
         if extracted.get("error"):
             return {"success": False, "error": extracted["error"]}
         text = (extracted.get("text") or "").strip()
@@ -3140,7 +3140,7 @@ def analyze_document_kr(s3_key: str = None, filename: str = None) -> dict:
         if len(contents) > _DOC_ANALYSIS_MAX_BYTES:
             return {"success": False, "error": "File too large. Maximum allowed size is 20MB."}
 
-        extracted = _extract_document_text(tmp_path, fname, contents)
+        extracted = _extract_document_text(tmp_path, fname, contents, s3_key)
         if extracted.get("error"):
             return {"success": False, "error": extracted["error"]}
         text = (extracted.get("text") or "").strip()

@@ -28,6 +28,7 @@ from openai import OpenAI
 import contextvars
 import llm_usage
 from llm_usage import make_openai_client
+import audio_transcription
 import model_registry
 import prompt_cache
 import model_router
@@ -6708,12 +6709,13 @@ async def analyze_legal_document(request: AnalyzeS3DocumentRequest):
             if not _context.openai_api_key:
                 raise HTTPException(status_code=400, detail="OpenAI API key required for audio transcription.")
             try:
-                broadcast_trace("action", "Transcribing audio with Whisper...", session_id,
+                broadcast_trace("action", "Transcribing audio...", session_id,
                     summary="Converting audio to text using speech recognition.")
                 client = make_openai_client(api_key=_context.openai_api_key)
-                with open(local_path, "rb") as audio_file:
-                    transcription = client.audio.transcriptions.create(model="whisper-1", file=audio_file)
-                extracted_text = transcription.text
+                # Whisper, or Amazon Transcribe while OpenAI is out of credits; off the event loop,
+                # since a Transcribe job is waited on.
+                extracted_text = await asyncio.to_thread(
+                    audio_transcription.transcribe, client, local_path, s3_key=s3_key, filename=filename)
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Failed to transcribe audio: {e}")
 
