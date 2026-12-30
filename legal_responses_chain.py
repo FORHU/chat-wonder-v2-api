@@ -898,7 +898,7 @@ async def streaming_run_function_chain_responses(
             # Verify→refine: give the model one chance to fix citations the finalizer
             # would otherwise silently gate. Needs a spare iteration to revise in.
             feedback = (
-                verify(full_response, refine_round)
+                (await asyncio.to_thread(verify, full_response, refine_round))
                 if (verify and full_response and iteration < _budget - 1)
                 else None
             )

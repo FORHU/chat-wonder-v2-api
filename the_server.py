@@ -2755,7 +2755,7 @@ async def sync_active_case_documents(session_id: str, case_document_ids, case_do
             "partial": False,
             "preloaded": True,
         }
-        _entry["_token_count"] = calculate_tokens(_text)
+        _entry["_token_count"] = await asyncio.to_thread(calculate_tokens, _text)
         state.case_document_cache[_did] = _entry
     # Only reuse what's already cached from an earlier get_case_document call this session —
     # no network calls here. A document not yet in cache simply isn't pre-populated; the
@@ -4660,7 +4660,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
         if not function_call["name"]:
             # Verify→refine (legal personas only; see legal_verify.make_legal_verifier).
             feedback = (
-                verify(full_response, refine_round)
+                (await asyncio.to_thread(verify, full_response, refine_round))
                 if (verify and full_response and iteration < _budget - 1)
                 else None
             )
@@ -5788,7 +5788,9 @@ async def chat_stream(websocket: WebSocket):
                 await websocket.close(code=1008)
                 return
             if persona == "legal":
-                user_input, _prefetch = prepare_legal_turn(user_input)
+                # In a thread: its PH authority prefetch makes up to 4 juris.ph calls (60s timeout each),
+                # and on the event loop that stalled every other socket on this one-process server.
+                user_input, _prefetch = await asyncio.to_thread(prepare_legal_turn, user_input)
                 if _prefetch and session_id and session_id in _context.sessions:
                     existing = list(_context.sessions[session_id].last_search_legal_results or [])
                     existing.extend(_prefetch)
@@ -6022,7 +6024,7 @@ async def chat_stream(websocket: WebSocket):
                 if full_response:
                     state.prompt.append(user_input)
                     final_text = full_response.strip()
-                    final_text = _finalize_chat_text(persona, final_text, state, user_input, addendum_override)
+                    final_text = await asyncio.to_thread(_finalize_chat_text, persona, final_text, state, user_input, addendum_override)
                     if persona in ("legal", "legal_uk", "legal_kr", *INTAKE_PERSONAS, *JSON_OBJECT_PERSONAS):
                         await websocket.send_text(final_text)
                     if persona in ("legal", "legal_uk", "legal_kr", *INTAKE_PERSONAS) and state.last_search_legal_results:
