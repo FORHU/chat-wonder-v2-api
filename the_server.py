@@ -4398,7 +4398,7 @@ def reason_loop(state, query: str, session_id: str = None, tools: list = None, a
     # auto-approves function calls, so /chat and the websocket path never
     # surface a pending_approval response.
     _auto_approval = True
-    if persona in ("legal", "legal_uk", "legal_kr"):
+    if persona in ("legal", "legal_uk", "legal_kr") and not getattr(state, "skip_legal_verify", False):
         _chain_kwargs["verify"] = make_legal_verifier(
             state, query=query, uk=(persona == "legal_uk"), judge=_attribution_judge(state) if persona == "legal_uk" else None
         )
@@ -5177,6 +5177,11 @@ def _chat(request: ChatRequest):
     state.last_used = time.time()
     # Always overwritten, so a caller that stops sending it can't inherit the previous turn's id.
     state.trace_turn_id = request.trace_turn_id
+    # Set every turn, as /chat-stream does: these were read only on the WS path, so a REST caller's
+    # opt-out (ilovelawyer-api's contradictions and outlook) was ignored, and any value a socket
+    # turn left on this session carried into the next REST turn.
+    state.skip_legal_verify = bool(request.skip_legal_verify)
+    state.require_research = request.require_research
     if request.user_id:
         state.user_id = request.user_id
 
