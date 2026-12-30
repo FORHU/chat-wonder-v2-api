@@ -26,7 +26,9 @@ SYSTEM_PROMPT = (
     "and nothing else. No markdown fences, no headings, no [Sources] block, no commentary.\n"
     "- Use only the text you are given. Do not invent parties, dates, amounts or quotes. Copy a "
     "quote word for word, or leave it out.\n"
-    "- Refer to documents by name, never by an internal id.\n"
+    "- Where the output format asks for a document id (docId, documentId and the like), copy "
+    "the id exactly as the message gives it: the software checks every reference against it. "
+    "In text meant for the lawyer, refer to documents by name.\n"
     "- If the text has nothing to extract, return the block with an empty list."
 )
 

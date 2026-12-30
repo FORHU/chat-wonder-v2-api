@@ -54,6 +54,13 @@ class LightExtractionTests(unittest.TestCase):
         self.assertIn("Extract the witnesses", user["content"])
         self.prefetch.assert_not_called()
 
+    def test_the_prompt_lets_the_model_copy_document_ids(self):
+        # The scene, event, witness and damages panes check each sourceRef's docId against the
+        # case's documents, so a prompt that forbids ids drops every source.
+        prompt = light_extraction.SYSTEM_PROMPT
+        self.assertNotIn("never by an internal id", prompt)
+        self.assertIn("copy the id exactly", prompt)
+
     def test_a_turn_without_the_flag_keeps_the_full_agent(self):
         seen = {}
 
