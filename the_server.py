@@ -29,6 +29,7 @@ import contextvars
 import llm_usage
 from llm_usage import make_openai_client
 import model_registry
+import light_extraction
 import model_router
 import routing_overrides
 import tier_routing
@@ -571,6 +572,9 @@ class ChatRequest(BaseModel):
     csets: Optional[int] = None
     case_document_ids: Optional[List[str]] = None
     case_document_chunk_ids: Optional[List[str]] = None
+    # One plain model call for a JSON pane that reads only its own prompt (light_extraction.py):
+    # short system prompt, no tools, an output cap. Legal personas only; ignored otherwise.
+    light_extraction: Optional[bool] = None
     # Every attached document's id/name/category, regardless of whether its chunks were
     # selected into this turn's context — see docs/adr/0005. Lets the model know an exhibit
     # exists (and fetch it via get_case_document) even when it didn't make the relevance cut.
@@ -4393,10 +4397,30 @@ def _uk_forced_first_tool(persona: str, state, query: str, tools) -> Optional[st
     return UK_RESEARCH_TOOL if UK_RESEARCH_TOOL in offered else None
 
 
+def _light_extraction_reply(state, query: str, system_prompt: str, persona: str, session_id: str = None) -> str:
+    """One model call, no tools, for a JSON pane in light extraction mode (light_extraction.py).
+    The legal model and effort for the persona still apply; tier and tenant routing, usage and the
+    Bedrock fallback come from tier_routing.text_completion and the session's client, as for every
+    other text-only legal call."""
+    _model, _reasoning_effort, _temperature, _max_chains = _legal_model_override(persona, state, query, session_id)
+    if _model is None:
+        _model = model_router.permitted_default(persona, _context.model)
+    prompt = (system_prompt or light_extraction.SYSTEM_PROMPT) + light_extraction.language_line(getattr(state, "reply_language", None))
+    args = light_extraction.completion_args(_model, light_extraction.messages(prompt, query), _reasoning_effort)
+    t0 = time.time()
+    llm_usage.current().add_pass()
+    completion = tier_routing.text_completion(state.openai_client, **args)
+    reply = light_extraction.reply_text(completion)
+    logging.info("light extraction [%s] %.2fs session=%s replyChars=%d", persona, time.time() - t0, session_id, len(reply))
+    return reply
+
+
 def reason_loop(state, query: str, session_id: str = None, tools: list = None, addendum_override: str = None, persona: str = "auto"):
     guidance = intake_guidance(persona, query)
     if guidance:
         return guidance
+    if getattr(state, "light_extraction", False) and persona in light_extraction.LEGAL_PERSONAS:
+        return _light_extraction_reply(state, query, addendum_override, persona, session_id)
     messages = prepare_chat_messages(state, query, addendum_override=addendum_override, persona=persona)
     _broadcast_retrieval_context(state, tools, addendum_override, session_id, query=query, persona=persona)
     state.turn_tool_calls = 0
@@ -4805,6 +4829,11 @@ async def streaming_reason_loop(state, query: str, session_id: str = None, tools
     if guidance:
         yield guidance
         return
+    if getattr(state, "light_extraction", False) and persona in light_extraction.LEGAL_PERSONAS:
+        reply = await asyncio.to_thread(_light_extraction_reply, state, query, addendum_override, persona, session_id)
+        if reply:
+            yield reply
+        return
     messages = prepare_chat_messages(state, query, addendum_override=addendum_override, persona=persona)
     _broadcast_retrieval_context(state, tools, addendum_override, session_id, query=query, persona=persona)
     await asyncio.sleep(0)
@@ -5076,11 +5105,14 @@ def _chat(request: ChatRequest):
     user_input = request.user_input or request.user_history_select or ""
 
     persona, user_input, filtered_tools, addendum_override = process_persona(user_input, request.jurisdiction)
+    if light_extraction.applies(request, persona):
+        addendum_override, filtered_tools = light_extraction.SYSTEM_PROMPT, []
     tier_routing.bind_legal_tools(persona, filtered_tools)
     if persona in INTAKE_PERSONAS and session_id in _context.sessions:
         _set_intake_turn(_context.sessions[session_id], request)
     if persona == "legal":
-        user_input, _prefetch = prepare_legal_turn(user_input)
+        # A light extraction turn reads only its own prompt: no authority prefetch for it.
+        user_input, _prefetch = (user_input, None) if light_extraction.applies(request, persona) else prepare_legal_turn(user_input)
         if _prefetch and session_id and session_id in _context.sessions:
             existing = list(_context.sessions[session_id].last_search_legal_results or [])
             existing.extend(_prefetch)
@@ -5196,6 +5228,7 @@ def _chat(request: ChatRequest):
     # turn left on this session carried into the next REST turn.
     state.skip_legal_verify = bool(request.skip_legal_verify)
     state.require_research = request.require_research
+    state.light_extraction = light_extraction.applies(request, persona)
     if request.user_id:
         state.user_id = request.user_id
 
@@ -5798,6 +5831,8 @@ async def chat_stream(websocket: WebSocket):
             state.current_query = user_input
 
             persona, user_input, filtered_tools, addendum_override = process_persona(user_input, request.jurisdiction)
+            if light_extraction.applies(request, persona):
+                addendum_override, filtered_tools = light_extraction.SYSTEM_PROMPT, []
             if persona in INTAKE_PERSONAS:
                 _set_intake_turn(state, request)
             try:
@@ -5809,7 +5844,8 @@ async def chat_stream(websocket: WebSocket):
             if persona == "legal":
                 # In a thread: its PH authority prefetch makes up to 4 juris.ph calls (60s timeout each),
                 # and on the event loop that stalled every other socket on this one-process server.
-                user_input, _prefetch = await asyncio.to_thread(prepare_legal_turn, user_input)
+                # A light extraction turn reads only its own prompt: no authority prefetch for it.
+                user_input, _prefetch = (user_input, None) if light_extraction.applies(request, persona) else await asyncio.to_thread(prepare_legal_turn, user_input)
                 if _prefetch and session_id and session_id in _context.sessions:
                     existing = list(_context.sessions[session_id].last_search_legal_results or [])
                     existing.extend(_prefetch)
@@ -5992,6 +6028,7 @@ async def chat_stream(websocket: WebSocket):
             # Set every turn so one request's opt-out never carries over to the next on this session.
             state.skip_legal_verify = bool(request.skip_legal_verify)
             state.require_research = request.require_research
+            state.light_extraction = light_extraction.applies(request, persona)
             # Dev-tester opt-in for live [CONF] frames — see ChatRequest.confidence_live. Reset
             # every turn for the same reason as the two flags above.
             state.confidence_live = bool(getattr(request, "confidence_live", False))
