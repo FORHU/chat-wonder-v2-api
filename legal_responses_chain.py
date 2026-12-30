@@ -38,6 +38,7 @@ import model_registry
 from chain_output import JSON_OBJECT_PERSONAS, output_format_args, tool_limit_instruction
 import ai_model_policy
 import model_router
+import prompt_cache
 import tier_routing
 from legal_verify import DRAFT_DISCARD, Verifier, inject_verifier_feedback, self_check_label, verifier_trace_text
 
@@ -63,6 +64,7 @@ def create_response(client, **args):
     if model_registry.current_routing_tenant():
         model = model_registry.resolve_model(None, args.get("model"))
         args["model"] = ai_model_policy.FALLBACK if model_registry.is_deepseek_model(model) else model
+    prompt_cache.apply(args.get("model"), args)
     billed_call = tier_routing.authorize(args, responses=True)
     if billed_call:
         client = client.with_options(max_retries=0)
