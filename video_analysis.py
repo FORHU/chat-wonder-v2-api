@@ -193,8 +193,29 @@ def _seconds(m: re.Match) -> int:
 # Frames and sound, through ilovelawyer-api's media route
 # ---------------------------------------------------------------------------
 
-def _api() -> tuple[str, str]:
-    base = (os.getenv("ILOVELAWYER_API_BASE") or "").rstrip("/")
+def allowed_api_base(value) -> Optional[str]:
+    """The ilovelawyer-api address a request said it came from, if it is one we may call back:
+    https on ilovelawyer.com or one of its subdomains, with no user, port, path or query. One
+    Chat Wonder serves more than one ilovelawyer-api (dev and production), so a video's frames
+    are read from the API that sent it, not from ILOVELAWYER_API_BASE. Anything else is ignored,
+    so the API key never goes to another host."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value.strip())
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if (parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None, 443)
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        return None
+    if host != "ilovelawyer.com" and not host.endswith(".ilovelawyer.com"):
+        return None
+    return f"https://{host}"
+
+
+def _api(api_base: Optional[str] = None) -> tuple[str, str]:
+    base = allowed_api_base(api_base) or (os.getenv("ILOVELAWYER_API_BASE") or "").rstrip("/")
     key = os.getenv("CHAT_WONDER_API_KEY", "")
     if not base or not key:
         raise PermanentFailure("ILOVELAWYER_API_BASE or CHAT_WONDER_API_KEY is not set")
@@ -212,10 +233,12 @@ def _http_get_bytes(url: str) -> bytes:
         return resp.read()
 
 
-def fetch_media(case_document_id: str, segment_index: int, from_sec: float, to_sec: float) -> dict:
+def fetch_media(case_document_id: str, segment_index: int, from_sec: float, to_sec: float,
+                api_base: Optional[str] = None) -> dict:
     """GET /api/v1/case-document/:id/video-segments/:index/media?from=&to= (seconds in the full
-    video): that range's frames ({atSec, url}) and the part's sound (audioUrl), as presigned links."""
-    base, key = _api()
+    video): that range's frames ({atSec, url}) and the part's sound (audioUrl), as presigned links.
+    Asked of `api_base` when the part's media named an allowed one (allowed_api_base)."""
+    base, key = _api(api_base)
     query = urllib.parse.urlencode({"from": f"{max(0.0, from_sec):.3f}", "to": f"{max(from_sec, to_sec):.3f}"})
     url = (f"{base}/api/v1/case-document/{urllib.parse.quote(str(case_document_id))}"
            f"/video-segments/{int(segment_index)}/media?{query}")
@@ -316,7 +339,15 @@ class Clip:
         stored = media.get("sound_notes")
         self.stored_sound_notes: Optional[str] = stored if isinstance(stored, str) else None
         self.video_id = f"seg-{self.segment_index}"
-        self._fetch = fetch or fetch_media
+        # The API that sent this part, when it said so: its frames are read back from there.
+        self.api_base = allowed_api_base(media.get("api_base"))
+        if fetch is not None:
+            self._fetch = fetch
+        elif self.api_base:
+            default_fetch = fetch_media
+            self._fetch = lambda *a, **kw: default_fetch(*a, api_base=self.api_base, **kw)
+        else:
+            self._fetch = fetch_media
         self._get_bytes = get_bytes or _http_get_bytes
         self._audio: Optional[bytes] = None
         self._size: Optional[tuple[int, int]] = None

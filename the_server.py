@@ -687,6 +687,10 @@ class VideoSegmentMedia(BaseModel):
     # earlier backup run, each line starting with its [hh:mm:ss] in the full video.
     timed_transcript: str = ""
     sound_notes: Optional[str] = None
+    # The ilovelawyer-api that sent this part (https://api.ilovelawyer.com for production). Its
+    # frames are read back from there when it is an allowed address; otherwise, or when not sent,
+    # from ILOVELAWYER_API_BASE (video_analysis.allowed_api_base).
+    api_base: Optional[str] = None
 
 class AnalyzeVideoSegmentRequest(BaseModel):
     media: VideoSegmentMedia

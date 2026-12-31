@@ -8,6 +8,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import unittest
 from unittest import mock
 
@@ -502,3 +503,37 @@ class ChatToolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CallingApiTests(unittest.TestCase):
+    """One Chat Wonder serves dev and production: a part's frames are read back from the API that
+    sent it, when that is an allowed ilovelawyer address."""
+
+    def test_only_https_ilovelawyer_addresses_are_allowed(self):
+        self.assertEqual(va.allowed_api_base("https://api.ilovelawyer.com"), "https://api.ilovelawyer.com")
+        self.assertEqual(va.allowed_api_base("https://API.ilovelawyer.com/"), "https://api.ilovelawyer.com")
+        self.assertEqual(va.allowed_api_base("https://ilovelawyer.com"), "https://ilovelawyer.com")
+        for bad in (None, "", "http://api.ilovelawyer.com", "https://api.ilovelawyer.com.evil.example",
+                    "https://evilovelawyer.com", "https://user@api.ilovelawyer.com", "https://api.ilovelawyer.com:8443",
+                    "https://api.ilovelawyer.com/x", "https://api.ilovelawyer.com/?a=1", 42):
+            self.assertIsNone(va.allowed_api_base(bad), bad)
+
+    def _media(self, **extra):
+        return {"case_document_id": "doc-1", "segment_index": 0, "start_sec": 0, "end_sec": 10,
+                "frame_count": 20, "fps": 2, "has_audio": False, **extra}
+
+    def test_frames_come_from_the_api_that_sent_the_part(self):
+        seen = []
+
+        def fake_get_json(url, headers):
+            seen.append(url)
+            return {"frames": []}
+
+        with mock.patch.object(va, "_http_get_json", fake_get_json), \
+                mock.patch.dict(os.environ, {"ILOVELAWYER_API_BASE": "https://dev-api.example", "CHAT_WONDER_API_KEY": "k"}):
+            va.Clip(self._media(api_base="https://api.ilovelawyer.com"))._fetch("doc-1", 0, 0, 1)
+            va.Clip(self._media())._fetch("doc-1", 0, 0, 1)
+            va.Clip(self._media(api_base="https://evil.example"))._fetch("doc-1", 0, 0, 1)
+        self.assertTrue(seen[0].startswith("https://api.ilovelawyer.com/api/v1/case-document/doc-1/"))
+        self.assertTrue(seen[1].startswith("https://dev-api.example/api/v1/case-document/doc-1/"))
+        self.assertTrue(seen[2].startswith("https://dev-api.example/api/v1/case-document/doc-1/"))
