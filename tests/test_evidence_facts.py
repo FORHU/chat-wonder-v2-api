@@ -102,6 +102,61 @@ class ExtractEvidenceFactsTests(unittest.TestCase):
         self.assertFalse(out["success"])
 
 
+class EvidenceFactsIssue929Tests(unittest.TestCase):
+    def test_empty_facts_are_no_reading(self):
+        payload = '{"is_email_screenshot": true, "facts": {"sender": null, "date": null, "amount": null, "agreement": ""}, "description": null}'
+        factory = lambda **kw: llm_usage.UsageTrackingOpenAI(_fake_vision_client(payload))
+        req = srv.ExtractEvidenceFactsRequest(image_url="https://example-bucket.s3.amazonaws.com/k/mould.jpg?sig=abc", filename="mould.jpg")
+        with mock.patch.object(srv, "make_openai_client", factory), \
+                mock.patch.object(srv._context, "openai_api_key", "k"), \
+                mock.patch.object(requests, "get", lambda *a, **kw: _fake_http_response(b"fake-jpg-bytes")):
+            out = asyncio.run(srv.extract_evidence_facts(req))
+        self.assertFalse(out["success"])
+        self.assertIsNone(out["facts"])
+
+    def test_prompt_says_a_watermark_is_not_what_the_photo_shows(self):
+        prompts = []
+
+        def create(**kw):
+            prompts.append(kw["messages"][0]["content"][0]["text"])
+            return _fake_vision_client('{"is_email_screenshot": false, "facts": null, "description": "Black mould on a wall."}').chat.completions.create(**kw)
+
+        factory = lambda **kw: llm_usage.UsageTrackingOpenAI(NS(chat=NS(completions=NS(create=create))))
+        req = srv.ExtractEvidenceFactsRequest(image_url="https://example-bucket.s3.amazonaws.com/k/mould.jpg?sig=abc", filename="mould.jpg")
+        with mock.patch.object(srv, "make_openai_client", factory), \
+                mock.patch.object(srv._context, "openai_api_key", "k"), \
+                mock.patch.object(requests, "get", lambda *a, **kw: _fake_http_response(b"fake-jpg-bytes")):
+            asyncio.run(srv.extract_evidence_facts(req))
+        self.assertIn("watermark", prompts[0])
+
+
+class VisionImageDataUrlTests(unittest.TestCase):
+    def _jpeg(self, size):
+        import io
+        from PIL import Image
+        out = io.BytesIO()
+        Image.new("RGB", size, (90, 120, 60)).save(out, format="JPEG")
+        return out.getvalue()
+
+    def test_a_large_photo_is_shrunk_to_the_models_size(self):
+        import base64, io
+        from PIL import Image
+        url = srv._vision_image_data_url(self._jpeg((4000, 3000)), "mould.jpg")
+        self.assertTrue(url.startswith("data:image/jpeg;base64,"))
+        with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as img:
+            self.assertEqual(max(img.size), srv.VISION_MAX_SIDE_PX)
+
+    def test_a_small_photo_goes_as_it_came(self):
+        import base64
+        raw = self._jpeg((800, 600))
+        url = srv._vision_image_data_url(raw, "receipt.jpg")
+        self.assertEqual(base64.b64decode(url.split(",", 1)[1]), raw)
+
+    def test_bytes_pillow_cannot_read_go_as_they_came(self):
+        url = srv._vision_image_data_url(b"fake-png-bytes", "x.png")
+        self.assertEqual(url, "data:image/png;base64," + __import__("base64").b64encode(b"fake-png-bytes").decode())
+
+
 class SuggestNextEvidenceTests(unittest.TestCase):
     def test_no_gaps_returns_no_suggestion_without_calling_openai(self):
         calls = []

@@ -58,6 +58,27 @@ class CategorizeUsageTests(unittest.TestCase):
         self.assertIn("Write the label in Korean", prompts[0])
         self.assertNotIn("Write the label in Korean", prompts[1])
 
+    def test_existing_folders_and_photos_are_in_the_prompt(self):
+        prompts = []
+
+        def create(**kw):
+            prompts.append(kw["messages"][-1]["content"])
+            return _fake_inner('{"category": "Photos"}').chat.completions.create(**kw)
+
+        factory = lambda **kw: llm_usage.UsageTrackingOpenAI(NS(chat=NS(completions=NS(create=create))))
+        with mock.patch.object(srv, "make_openai_client", factory), \
+                mock.patch.object(srv._context, "openai_api_key", "k"):
+            asyncio.run(srv.categorize_document(srv.CategorizeDocumentRequest(
+                text="Black mould on a bedroom wall.", filename="mould.jpg",
+                existing_categories=["Photos", "Payment Proof", "Photos", " "], is_image=True)))
+            asyncio.run(srv.categorize_document(srv.CategorizeDocumentRequest(text="Lease")))
+        self.assertIn("- Photos\n- Payment Proof\n", prompts[0])
+        self.assertIn("reply with that folder's name exactly", prompts[0])
+        self.assertIn("This file is a photo or other image.", prompts[0])
+        self.assertIn("never by a watermark", prompts[0])
+        self.assertNotIn("The case already has these folders", prompts[1])
+        self.assertNotIn("This file is a photo", prompts[1])
+
     def test_missing_key_still_returns_zero_usage(self):
         with mock.patch.object(srv._context, "openai_api_key", None):
             out = asyncio.run(srv.categorize_document(srv.CategorizeDocumentRequest(text="t")))
