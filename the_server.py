@@ -737,6 +737,12 @@ class CategorizeDocumentRequest(BaseModel):
     # The case's language ("ko", "en", ...): the label is shown to the lawyer as the document's
     # group in the Evidence pane, so a Korean case gets Korean labels. None keeps English.
     language: Optional[str] = None
+    # The names of the AI folders the case already has (ilovelawyer-api files each document into
+    # the folder named by its label): a document of a kind that already has a folder gets that
+    # folder's name back, so a case's files share a few folders instead of one each (#929).
+    existing_categories: Optional[List[str]] = None
+    # The file is a photo or other image (its text is then a vision description and/or OCR).
+    is_image: Optional[bool] = None
 
 class SynthesizeDocumentsRequest(BaseModel):
     summaries: List[str]
@@ -6637,9 +6643,23 @@ def _category_language_rule(language: Optional[str]) -> str:
     """The prompt line that sets the label's language; empty for English (the examples are)."""
     code = (language or "").strip().lower().replace("_", "-").split("-")[0]
     if code == "ko":
-        return ("Write the label in Korean, as a Korean lawyer would name the document "
-                "(e.g. \"임대차계약서\", \"내용증명\", \"문자메시지 내역\", \"준비서면\").\n\n")
+        return ("Write the label in Korean, as a Korean lawyer would name the kind of document "
+                "(e.g. \"사진\", \"송금 내역\", \"계약서\", \"내용증명\", \"문자메시지 내역\", \"준비서면\").\n\n")
     return ""
+
+
+def _category_existing_rule(existing: Optional[List[str]]) -> str:
+    """The prompt lines that send a document to a folder the case already has (#929)."""
+    names = []
+    for name in existing or []:
+        if isinstance(name, str) and name.strip() and name.strip() not in names:
+            names.append(name.strip()[:80])
+    if not names:
+        return ""
+    listed = "\n".join(f"- {n}" for n in names[:30])
+    return ("The case already has these folders:\n" f"{listed}\n"
+            "If this document is the same kind as one of them, reply with that folder's name exactly "
+            "as written. Make a new label only when none of them fits.\n\n")
 
 
 @app.post("/api/legal/categorize-document")
@@ -6658,11 +6678,18 @@ async def categorize_document(request: CategorizeDocumentRequest):
     try:
         client = make_openai_client(api_key=_context.openai_api_key)
         prompt = (
-            "You are categorizing an uploaded legal case document. Based on its content, "
-            "return ONLY a JSON object with one key: 'category' — a short (2-5 word) label "
-            "for what this document IS (e.g. \"Employment Contract\", \"Court Pleading\", "
-            "\"Demand Letter\", \"Medical Record\", \"Correspondence\", \"Affidavit\"). "
-            "Choose the label yourself — there is no fixed list. Be specific but concise.\n\n"
+            "You are filing an uploaded legal case document into a folder. Based on its content, "
+            "return ONLY a JSON object with one key: 'category' — a short (1-4 word) label for the "
+            "KIND of document this is, so that the case's files group into a few folders (e.g. "
+            "\"Photos\", \"Payment Proof\", \"Correspondence\", \"Messages\", \"Contracts\", "
+            "\"Official Notices\", \"Medical Records\", \"Court Documents\"). Name the kind, not "
+            "this one file: files of the same kind share one label. A photo of a place, damage, an "
+            "injury or an object is \"Photos\"; a receipt, bank transfer or payment screenshot is "
+            "\"Payment Proof\", whatever the payment was for.\n"
+            "Name it by what the document is, never by a watermark, stamp, header or footer laid "
+            "over it (such as \"Sample\", \"Draft\", \"Confidential\" or \"Test data\").\n\n"
+            f"{'This file is a photo or other image.' + chr(10) + chr(10) if request.is_image else ''}"
+            f"{_category_existing_rule(request.existing_categories)}"
             f"{_category_language_rule(request.language)}"
             f"Filename: {request.filename or 'unknown'}\n\n"
             f"Document text (first 3000 chars):\n{request.text[:3000]}"
@@ -6885,6 +6912,45 @@ async def analyze_legal_document(request: AnalyzeS3DocumentRequest):
 
 
 VISION_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+# The longest side a photo is sent to the vision model at. gpt-4o reads an image at no more than
+# 2048 pixels on its longest side anyway, so a 4000-pixel phone photo of several megabytes only
+# makes the call slower, and ilovelawyer-api gives describe-image and extract-evidence-facts 20
+# seconds before it indexes the photo without a description (#929).
+VISION_MAX_SIDE_PX = 2048
+# What the vision prompts say about text laid over a photo: QA's damp photos carried a "Fictional
+# Test Data" watermark, and that text ended up as the photo's whole reading and its folder (#929).
+VISION_WATERMARK_RULE = (
+    "A watermark or stamp laid over the image (for example \"Sample\", \"Draft\" or \"Test data\") "
+    "is not what the image shows: mention it at most once, at the end."
+)
+
+
+def _vision_image_data_url(contents: bytes, filename: str) -> str:
+    """The image as a data URL for the vision model. When Pillow can read it, a photo larger than
+    VISION_MAX_SIDE_PX, or in a format the model doesn't take (HEIC), is turned upright, shrunk and
+    sent as JPEG; anything else goes as it came."""
+    import base64, mimetypes
+    ext = os.path.splitext(filename)[1].lower()
+    try:
+        from PIL import Image, ImageOps
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except Exception:
+            pass
+        with Image.open(io.BytesIO(contents)) as opened:
+            if max(opened.size) > VISION_MAX_SIDE_PX or ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                img = ImageOps.exif_transpose(opened)
+                img.thumbnail((VISION_MAX_SIDE_PX, VISION_MAX_SIDE_PX))
+                if img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                out = io.BytesIO()
+                img.save(out, format="JPEG", quality=85)
+                return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode("utf-8")
+    except Exception as e:
+        logging.info(f"[Vision] '{filename}' sent as uploaded, it could not be resized: {e}")
+    mime_type = mimetypes.guess_type(filename)[0] or f"image/{ext[1:]}"
+    return f"data:{mime_type};base64,{base64.b64encode(contents).decode('utf-8')}"
 
 
 @app.post("/api/legal/describe-image")
@@ -6921,9 +6987,7 @@ async def describe_image(request: DescribeImageRequest):
         return {"success": False, "description": None, "usage": llm_usage.current().to_dict()}
 
     try:
-        import base64, mimetypes
-        b64 = base64.b64encode(contents).decode("utf-8")
-        mime_type = mimetypes.guess_type(filename)[0] or f"image/{ext[1:]}"
+        image_url = _vision_image_data_url(contents, filename)
         broadcast_trace("action", "Describing image with AI vision...", session_id,
             summary="The AI is looking at the photo to describe what it shows.")
         client = make_openai_client(api_key=_context.openai_api_key)
@@ -6935,9 +6999,9 @@ async def describe_image(request: DescribeImageRequest):
                     "factually what it shows: the setting, any people present (without trying to "
                     "identify who they are), objects, vehicles, visible damage or injuries, signage, "
                     "and any visible text. Do not offer legal conclusions or speculate about fault. "
-                    "If the image is unclear, say so explicitly."
+                    "If the image is unclear, say so explicitly. " + VISION_WATERMARK_RULE
                 )},
-                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                {"type": "image_url", "image_url": {"url": image_url}},
             ]}],
             max_tokens=800,
         )
@@ -7058,10 +7122,7 @@ async def extract_evidence_facts(request: ExtractEvidenceFactsRequest):
         return {"success": False, "is_email_screenshot": False, "facts": None, "description": None, "usage": llm_usage.current().to_dict()}
 
     try:
-        import base64, mimetypes
-        ext = os.path.splitext(filename)[1].lower()
-        b64 = base64.b64encode(contents).decode("utf-8")
-        mime_type = mimetypes.guess_type(filename)[0] or f"image/{ext[1:]}"
+        image_url = _vision_image_data_url(contents, filename)
         broadcast_trace("action", "Extracting evidence facts with AI vision...", session_id,
             summary="The AI is reading the photo for the facts it establishes.")
         client = make_openai_client(api_key=_context.openai_api_key)
@@ -7076,7 +7137,7 @@ async def extract_evidence_facts(request: ExtractEvidenceFactsRequest):
             "setting, any people present (without trying to identify who they are), objects, "
             "vehicles, visible damage or injuries, signage, and any visible text. Do not offer "
             "legal conclusions or speculate about fault. If the image is unclear, say so "
-            "explicitly.\n\n"
+            "explicitly. " + VISION_WATERMARK_RULE + "\n\n"
             "Return only valid JSON of this exact shape:\n"
             '{"is_email_screenshot": true|false, '
             '"facts": {"sender": str|null, "date": str|null, "amount": str|null, "agreement": str|null} | null, '
@@ -7088,7 +7149,7 @@ async def extract_evidence_facts(request: ExtractEvidenceFactsRequest):
             model="gpt-4o",
             messages=[{"role": "user", "content": [
                 {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                {"type": "image_url", "image_url": {"url": image_url}},
             ]}],
             max_tokens=800,
             response_format={"type": "json_object"},
@@ -7105,6 +7166,10 @@ async def extract_evidence_facts(request: ExtractEvidenceFactsRequest):
 
     is_email = bool(parsed.get("is_email_screenshot"))
     facts = parsed.get("facts") if is_email and isinstance(parsed.get("facts"), dict) else None
+    # Facts with nothing in them are no reading: unsuccessful, so ilovelawyer-api asks
+    # describe-image instead of indexing an empty list (#929).
+    if facts is not None and not any(isinstance(v, str) and v.strip() for v in facts.values()):
+        facts = None
     description = (parsed.get("description") or None) if not is_email else None
     if description is not None and not isinstance(description, str):
         description = None
