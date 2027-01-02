@@ -7321,7 +7321,7 @@ Be legally precise, referencing Philippine law where applicable. Synthesize — 
         raise HTTPException(status_code=500, detail=f"Failed to generate synthesis: {e}")
 
 
-# The stylist app's cosmetics, outfit and image-proxy endpoints live in server_extras.py.
+# The stylist app's cosmetics and outfit endpoints live in server_extras.py.
 from server_extras import router as _extras_router  # noqa: E402
 
 app.include_router(_extras_router)

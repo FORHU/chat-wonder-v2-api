@@ -409,19 +409,15 @@
     legs: 0.8, feet: 1.3, rightHand: 2,
   };
 
-  function proxyUrl(src) {
-    const base = document.getElementById("serverUrl").value.trim().replace(/\/$/, "");
-    // Route through the Python server so crossOrigin works without CORS issues
-    return `${base}/api/proxy-image?url=${encodeURIComponent(src)}`;
-  }
-
+  // Loaded straight from their own host (the server's /api/proxy-image route was removed): the host
+  // has to send CORS headers, or the browser refuses to let the canvas read the picture.
   function loadImg(src) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = "anonymous";
       img.onload = () => resolve(img);
       img.onerror = reject;
-      img.src = proxyUrl(src);
+      img.src = src;
     });
   }
 

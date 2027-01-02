@@ -17,4 +17,3 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_evidence_facts.py'
       - run: python -m unittest discover -s tests -p 'test_describe_image.py'
       - run: python -m unittest discover -s tests -p 'test_llm_usage_handlers.py'
-      - run: python -m unittest discover -s tests -p 'test_image_proxy.py'

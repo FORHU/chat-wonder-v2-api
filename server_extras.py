@@ -1,13 +1,12 @@
-"""The stylist app's endpoints: cosmetics scan and match, outfit generation, and the image proxy
-the stylist app and its test page use. Moved out of the_server.py unchanged (Legal Terminal plan, change 16); each
-handler imports what it needs from the_server when it runs, since the_server imports this module."""
+"""The stylist app's endpoints: cosmetics scan and match, and outfit generation. Moved out of
+the_server.py unchanged (Legal Terminal plan, change 16); each handler imports what it needs from
+the_server when it runs, since the_server imports this module."""
 import logging
 import os
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import Response
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
 import s3_storage
@@ -236,22 +235,3 @@ async def tailor_generate_outfit(
         broadcast_trace("cognition", f"Outfit render failed — {e}", None,
             summary="Outfit render failed due to an error.")
         raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/api/proxy-image")
-async def proxy_image(url: str = Query(..., description="Public image URL to proxy")):
-    """Fetches a public image server-side and returns it, so canvas.toBlob() works without CORS
-    taint (testers/test_tailor.html and the stylist app). image_proxy.fetch_image refuses private,
-    internal and cloud-metadata addresses (after DNS and on every redirect), anything that isn't an
-    image, and images over its size cap."""
-    import asyncio
-    import image_proxy
-    try:
-        data, content_type = await asyncio.to_thread(image_proxy.fetch_image, url)
-    except image_proxy.ImageProxyError as e:
-        raise HTTPException(status_code=e.status, detail=str(e))
-    return Response(content=data, media_type=content_type, headers={
-        "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "default-src 'none'; sandbox",
-        "Cache-Control": "private, max-age=300",
-    })
