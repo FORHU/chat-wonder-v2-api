@@ -208,3 +208,30 @@ class DeepseekCompletionsEventsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FunctionCallDoneEventTests(unittest.TestCase):
+    """A closing .done event decides a call's arguments, but one that arrives without them must
+    not wipe what the .added/.delta events already built: an empty string reached the PH search
+    tools as a call with no query (PH dev on the Bedrock backup, Jan 2)."""
+
+    def _stream(self, done_item):
+        pending = {}
+        apply_responses_event(NS(type="response.output_item.added", output_index=0,
+                                 item=NS(type="function_call", call_id="call_1", name="search_jurisprudence")), pending)
+        apply_responses_event(NS(type="response.function_call_arguments.delta", output_index=0, delta='{"query": '), pending)
+        apply_responses_event(NS(type="response.function_call_arguments.delta", output_index=0, delta='"deposit"}'), pending)
+        apply_responses_event(NS(type="response.output_item.done", output_index=0, item=done_item), pending)
+        return pending[0]
+
+    def test_done_with_empty_arguments_keeps_the_streamed_arguments(self):
+        call = self._stream(NS(type="function_call", call_id="call_1", name="search_jurisprudence", arguments=""))
+        self.assertEqual(call, {"call_id": "call_1", "name": "search_jurisprudence", "arguments": '{"query": "deposit"}'})
+
+    def test_done_without_an_arguments_field_or_ids_keeps_what_was_streamed(self):
+        call = self._stream(NS(type="function_call"))
+        self.assertEqual(call, {"call_id": "call_1", "name": "search_jurisprudence", "arguments": '{"query": "deposit"}'})
+
+    def test_done_with_arguments_still_wins(self):
+        call = self._stream(NS(type="function_call", call_id="call_1", name="search_jurisprudence", arguments='{"query": "earnest money"}'))
+        self.assertEqual(call["arguments"], '{"query": "earnest money"}')
