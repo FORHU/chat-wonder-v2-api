@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from types import SimpleNamespace
 from typing import List, Optional
@@ -42,6 +43,8 @@ import prompt_cache
 from reason_filter import ReasonLineFilter
 import tier_routing
 from legal_verify import DRAFT_DISCARD, Verifier, inject_verifier_feedback, self_check_label, verifier_trace_text
+
+log = logging.getLogger(__name__)
 
 
 def create_response(client, **args):
@@ -313,11 +316,23 @@ def apply_responses_event(event, pending_calls: dict) -> Optional[str]:
     elif et == "response.output_item.done" and getattr(event.item, "type", None) == "function_call":
         # .done's item.arguments is the authoritative complete string;
         # reconcile in case any delta was dropped (defensive, .added already
-        # carries call_id/name per the Stage 0 spike).
+        # carries call_id/name per the Stage 0 spike). A .done that carries no
+        # arguments (or no call_id/name) never wipes what the deltas already built:
+        # an empty string here reached the tool as a call with no arguments, so a
+        # search ran with no query ("query is required") and the chat said it
+        # found nothing.
+        streamed = pending_calls.get(event.output_index) or {}
+        done_arguments = getattr(event.item, "arguments", None)
+        if not done_arguments and streamed.get("arguments"):
+            log.warning(
+                "Responses stream: function_call .done had no arguments, kept the %d streamed chars name=%s",
+                len(streamed["arguments"]),
+                getattr(event.item, "name", None) or streamed.get("name"),
+            )
         pending_calls[event.output_index] = {
-            "call_id": event.item.call_id,
-            "name": event.item.name,
-            "arguments": event.item.arguments,
+            "call_id": getattr(event.item, "call_id", None) or streamed.get("call_id"),
+            "name": getattr(event.item, "name", None) or streamed.get("name"),
+            "arguments": done_arguments or streamed.get("arguments", ""),
         }
     elif et == "response.output_text.delta":
         return event.delta

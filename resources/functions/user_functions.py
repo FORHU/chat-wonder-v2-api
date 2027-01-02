@@ -269,6 +269,8 @@ def search_jurisprudence(
     """Semantic search over Philippine Supreme Court decisions via juris.ph MCP."""
     query = (query or "").strip()
     if not query:
+        # Logged: a call with no query is a broken tool call upstream, not a search that found nothing.
+        _logger.warning("search_jurisprudence called without a query")
         return {"success": False, "error": "query is required"}
 
     limit = max(1, min(int(limit or 5), 20))
@@ -327,6 +329,7 @@ def search_republic_acts(query: str = None, limit: int = 5, year: int = None) ->
 
     query = (query or "").strip()
     if not query:
+        _logger.warning("search_republic_acts called without a query")
         return {"success": False, "error": "query is required"}
 
     limit = max(1, min(int(limit or 5), 20))
