@@ -8,6 +8,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import uuid
 import json
+from tool_call_args import accumulate_tool_call_delta, clear_tool_call_state, parse_tool_arguments
 import time
 import re
 import io
@@ -2991,10 +2992,7 @@ def _prefill_uk_pleading_authorities(function_call: dict, session_id: str) -> No
 def execute_function_call(function_call: dict, session_id: str = None):
     func_name = function_call.get("name")
     tier_routing.check_tool(func_name)
-    try:
-        func_args = json.loads(function_call.get("arguments", "{}"))
-    except Exception:
-        func_args = {}
+    func_args = parse_tool_arguments(func_name, function_call.get("arguments", "{}"))
 
     if func_name not in globals():
         logging.error(f"Function {func_name} not found in globals.")
@@ -3440,11 +3438,7 @@ def run_function_chain(state, messages: list, max_chains: int = 7, session_id: s
         for chunk in stream_resp:
             delta = chunk.choices[0].delta
             if hasattr(delta, "tool_calls") and delta.tool_calls:
-                tc = delta.tool_calls[0]
-                if tc.function.name:
-                    function_call["name"] = tc.function.name
-                if tc.function.arguments:
-                    function_call["arguments"] += tc.function.arguments
+                accumulate_tool_call_delta(function_call, delta.tool_calls)
             elif hasattr(delta, "function_call") and delta.function_call:
                 fc = delta.function_call
                 if fc.name:
@@ -3454,6 +3448,7 @@ def run_function_chain(state, messages: list, max_chains: int = 7, session_id: s
             elif hasattr(delta, "content") and delta.content:
                 last_response += delta.content if structured else delta.content.replace("~", "-")
 
+        clear_tool_call_state(function_call)
         if not function_call["name"] and last_response:
             preview = last_response[:200].replace('\n', ' ')
             broadcast_trace("cognition", f"LLM produced final text ({len(last_response)} chars): \"{preview}{'…' if len(last_response) > 200 else ''}\"", session_id,
@@ -4629,11 +4624,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
         async for chunk in _astream_llm(perform_chat, messages):
             delta = chunk.choices[0].delta
             if hasattr(delta, "tool_calls") and delta.tool_calls:
-                tc = delta.tool_calls[0]
-                if tc.function.name:
-                    function_call["name"] = tc.function.name
-                if tc.function.arguments:
-                    function_call["arguments"] += tc.function.arguments
+                accumulate_tool_call_delta(function_call, delta.tool_calls)
             elif hasattr(delta, "function_call") and delta.function_call:
                 fc = delta.function_call
                 if fc.name:
@@ -4700,6 +4691,7 @@ async def streaming_run_function_chain(state, messages: list, max_chains: int = 
                 last_response += _xai_buffer
                 yield _xai_buffer
 
+        clear_tool_call_state(function_call)
         _iter_elapsed = time.time() - _iter_start
         if function_call["name"]:
             logging.info(
