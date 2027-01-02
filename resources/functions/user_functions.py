@@ -215,6 +215,18 @@ def _juris_call(tool_name: str, arguments: dict) -> dict:
     return payload if isinstance(payload, dict) else {"data": payload}
 
 
+def _juris_results(payload: dict, tool_name: str) -> list:
+    """The `results` list of a juris.ph search. An answer without one (a changed reply shape, or
+    plain text where JSON was expected) is a failure, not an empty search: it is raised, so the
+    chat and the research steps say the search failed instead of "no results"."""
+    rows = payload.get("results") if isinstance(payload, dict) else None
+    if isinstance(rows, list):
+        return rows
+    keys = sorted(payload.keys()) if isinstance(payload, dict) else type(payload).__name__
+    _logger.error("juris_mcp %s answered without a results list keys=%s", tool_name, keys)
+    raise ValueError(f"juris.ph {tool_name} answered without a results list")
+
+
 def _normalize_search_results(rows: list, doc_kind: str) -> list:
     mapped = []
     for row in rows or []:
@@ -279,7 +291,7 @@ def search_jurisprudence(
 
     try:
         payload = _juris_call("search_jurisprudence", args)
-        results = _normalize_search_results(payload.get("results") or [], "jurisprudence")
+        results = _normalize_search_results(_juris_results(payload, "search_jurisprudence"), "jurisprudence")
         result = {
             "success": True,
             "query": query,
@@ -293,6 +305,8 @@ def search_jurisprudence(
         _search_cache[cache_key] = {"timestamp": time.time(), "result": result.copy()}
         return result
     except Exception as e:
+        # Logged: a failure here used to reach the chat only as "no results".
+        _logger.error("search_jurisprudence failed error_type=%s error=%s", type(e).__name__, e)
         return {
             "success": False,
             "error": str(e),
@@ -349,7 +363,7 @@ def search_republic_acts(query: str = None, limit: int = 5, year: int = None) ->
         if year is not None:
             args["year"] = int(year)
         payload = _juris_call("search_republic_acts", args)
-        return _normalize_search_results(payload.get("results") or [], "republic_act")
+        return _normalize_search_results(_juris_results(payload, "search_republic_acts"), "republic_act")
 
     try:
         if len(plan.queries) == 1:
@@ -374,6 +388,7 @@ def search_republic_acts(query: str = None, limit: int = 5, year: int = None) ->
         _search_cache[cache_key] = {"timestamp": time.time(), "result": result.copy()}
         return result
     except Exception as e:
+        _logger.error("search_republic_acts failed error_type=%s error=%s", type(e).__name__, e)
         return {
             "success": False,
             "error": str(e),

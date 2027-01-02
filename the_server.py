@@ -3628,6 +3628,9 @@ def _interpret_score(score: float) -> str:
 
 def _summarize_tool_result(tool_name: str, result) -> str:
     try:
+        if tool_name in ("search_jurisprudence", "search_republic_acts") and isinstance(result, dict) and result.get("success") is False:
+            kind = "jurisprudence" if tool_name == "search_jurisprudence" else "Republic Act"
+            return f"The {kind} search failed: {str(result.get('error') or 'unknown error')[:160]}"
         if tool_name == "search_jurisprudence":
             results = result.get("results", []) if isinstance(result, dict) else []
             if results:
@@ -3994,6 +3997,10 @@ def _trace_count_for_result(tool_name: str, result) -> "int | None":
         return None
     try:
         if tool_name in ("search_jurisprudence", "search_republic_acts"):
+            # A search that failed (juris.ph unreachable, refused or erroring) has no count: it
+            # used to read as "0 sources", which looked like juris.ph had nothing on the point.
+            if result.get("success") is False:
+                return None
             return len(result.get("results", []))
         if tool_name == "search_nearby_places":
             return len(result.get("places", []))
